@@ -533,10 +533,10 @@ jobs:
           if (-not $windeploy) { Write-Host "[ERROR] 未找到 windeployqt"; exit 1 }
           $distExe = Join-Path $distAbs "QingMo.exe"
           Write-Host ">>> windeployqt 部署 Qt 运行库与插件"
-          & $windeploy --release --no-translations --compiler-runtime $distExe
+          & $windeploy --release --no-translations --no-angle --no-opengl-sw --compiler-runtime $distExe
           if ($LASTEXITCODE -ne 0) {
               Write-Host "    [WARN] windeployqt --compiler-runtime 失败，尝试不带 --compiler-runtime 重试"
-              & $windeploy --release --no-translations $distExe
+              & $windeploy --release --no-translations --no-angle --no-opengl-sw $distExe
               if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] windeployqt 失败（退出码 $LASTEXITCODE）"; exit 1 }
           }
 

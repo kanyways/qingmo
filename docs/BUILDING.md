@@ -124,7 +124,7 @@ ctest --test-dir build --output-on-failure
 ```bash
 mkdir -p dist/QingMo
 cp build/QingMo.exe dist/QingMo/
-windeployqt --release --no-translations dist/QingMo/QingMo.exe
+windeployqt --release --no-translations --no-angle --no-opengl-sw dist/QingMo/QingMo.exe
 ```
 
 > 说明：MSYS2 当前软件源可能已不包含 `qt5-tools` 包；若缺少 `windeployqt`，可从 `repo.msys2.org` 的 `mingw-w64-x86_64-qt5-tools-5.15.19-2` 归档提取 `windeployqt-qt5.exe`（CI 的 Windows job 会自动完成），或手动复制所需的 Qt DLL 与 `platforms/`、`styles/`、`imageformats/`、`sqldrivers/` 插件。
