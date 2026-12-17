@@ -22,7 +22,11 @@
 #include <QUrl>
 #include <QWidget>
 
+#include <atomic>
+#include <memory>
+
 class QHideEvent;
+class QShowEvent;
 class QScrollBar;
 class QSplitter;
 class QTextBrowser;
@@ -57,8 +61,8 @@ public:
     static constexpr int kHighlighterMaxChars = 128 * 1024;
     /** 大纲/字数统计上限。 */
     static constexpr int kAnalysisMaxChars = 4 * 1024 * 1024;
-    /** 超大文档分块渲染时每块的目标 HTML 字符数。 */
-    static constexpr int kPreviewChunkChars = 16 * 1024;
+    /** 超大文档分块渲染时每块的目标 HTML 字符数（小分片控制单帧插入耗时，目标 <50ms）。 */
+    static constexpr int kPreviewChunkChars = 1024;
     /** 主题切换时就地重着色的最大字符数（更大的文档走异步分块重建，避免逐段重排卡顿）。 */
     static constexpr int kRecolorMaxChars = 32 * 1024;
     /** IR 模式允许的最大顶层块数（超过后安全降级，不进入/退出 IR）。 */
@@ -67,10 +71,47 @@ public:
     static constexpr int kPreviewCodeBlockTableProperty = kThemeCodeBlockTableProperty;
     static constexpr int kPreviewCodeBlockRadiusProperty = kThemeCodeBlockRadiusProperty;
 
-    explicit DocumentTab(QWidget* parent = nullptr);
-    ~DocumentTab() override = default;
+    /**
+     * 文档加载阶段（供加载遮罩步骤条与状态驱动；真实阶段推进，不伪造）。
+     */
+    enum class LoadStage {
+        Idle,              ///< 未加载
+        Queued,            ///< 已入队等待读取
+        Reading,           ///< 读取/解码/装入源码
+        SourceReady,       ///< 源文档已装入编辑器
+        PreparingPreview,  ///< 解析 Markdown / 主题 / 图表 / 公式 / 切块
+        FillingPreview,    ///< 真实分块渲染预览 0..N
+        Finalize,          ///< 交换预览文档 / 格式化 / 恢复滚动
+        Ready,             ///< 加载完成
+        Failed,            ///< 加载失败（不残留遮罩）
+        Cancelled          ///< 加载被取消/被新请求取代（丢弃过期结果）
+    };
+    Q_ENUM(LoadStage)
 
+    explicit DocumentTab(QWidget* parent = nullptr);
+    ~DocumentTab() override;
+
+    /**
+     * 同步加载文件（供 CLI 与非交互测试兼容）：内部复用统一阶段逻辑，
+     * 大文档的预览准备仍异步进行（不阻塞返回后的 UI 事件循环）。
+     * @param path 文件路径。
+     * @param error 失败原因（可空）。
+     * @return 文件读取与源文档装入是否成功。
+     */
     bool loadFile(const QString& path, QString* error);
+    /**
+     * 异步加载文件（立即返回）：读取/解码在 worker 线程执行，源文档装入分片让出事件循环，
+     * Markdown 解析在 worker 执行，随后由真实分块渲染预览。
+     * 完成后发出 loadFinished（源文档与预览准备交棒完成或失败/取消）。
+     * @param path 文件路径。
+     */
+    void beginLoadFile(const QString& path);
+    /** 取消当前加载/预览准备（递增 epoch 丢弃过期 worker 结果并隐藏遮罩）。 */
+    void cancelLoad();
+    /** 当前加载阶段。 */
+    LoadStage loadStage() const { return loadStage_; }
+    /** 是否仍有异步加载事务进行中（含源文档装入与预览准备）。 */
+    bool isLoadInProgress() const { return loadInFlight_; }
     void setUntitledText(const QString& text = QString());
     /** 用崩溃恢复草稿覆盖当前正文，标记为未保存并恢复光标。 */
     void setTextFromDraft(const QString& text, int cursorPosition);
@@ -87,6 +128,7 @@ public:
     int loadingMinDisplayMs() const { return loadingMinDisplayMs_; }
 protected:
     void resizeEvent(QResizeEvent* event) override;
+    void showEvent(QShowEvent* event) override;
     void hideEvent(QHideEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
 public:
@@ -213,6 +255,10 @@ signals:
     void viewModeChanged(ViewMode mode);
     /** 大文档加载遮罩激活状态变化（true=显示，false=隐藏）。 */
     void loadingChanged(bool loading);
+    /** 真实加载阶段变化（detail 为阶段说明文案，供遮罩步骤条/阶段行显示）。 */
+    void loadStageChanged(LoadStage stage, const QString& detail);
+    /** 异步加载入口（beginLoadFile）结束：源文档与预览准备交棒完成、失败或取消。 */
+    void loadFinished(bool ok, const QString& error);
     /** 增量预览确定性进度更新（percent 0–100，current/total 为已插入/总分块数）。 */
     void previewProgressChanged(int percent, int current, int total);
     /** 增量预览渲染状态变化（true=准备/分块中，false=完成或取消）。 */
@@ -237,12 +283,38 @@ private:
     void updateLargeFilePolicy(bool freshDocument = false);
     void showPreviewPausedNotice();
     void showPreviewRenderingNotice();
-    /** 显示整页加载遮罩并立即绘制一帧（QEventLoop::ExcludeUserInputEvents）。 */
-    void showLoadOverlay(const QString& detail);
-    /** 加载正常结束：交给预览进度遮罩或按最短展示时长延迟隐藏。 */
-    void finishLoadOverlay();
+    /** 显示整页加载遮罩（不调用 processEvents，由事件循环自然绘制）。 */
+    void showLoadOverlay(const QString& fileName, const QString& detail, int stageIndex);
+    /** 加载正常结束：handoff 为 true 时淡出交棒预览胶囊；否则按最短展示延迟后进入完成态并隐藏。 */
+    void finishLoadOverlay(bool handoffToPreview);
+    /** 真实完成：进入完成态（对勾停留/淡出），由遮罩隐藏事件触发 loadingChanged(false)。 */
+    void completeLoadOverlayWithCheck();
     /** 立即隐藏加载遮罩并发射 loadingChanged(false)（幂等）。 */
     void hideLoadOverlayNow();
+    /** 开启一次加载会话（取消旧任务、递增纪元、建立取消令牌、进入 Queued/Reading）。 */
+    void beginLoadSession(const QString& fileName, qint64 byteSize, bool async, const QString& detail,
+                          bool showMainOverlay);
+    /** 同步把文本装入编辑器（QSignalBlocker 包裹）。 */
+    void installSourceSync(const QString& text);
+    /** 异步大文档分片装入编辑器（时间片让出事件循环，取消时回滚旧文档）。 */
+    void startChunkedSourceInstall();
+    /** 中止分片装入并回滚到装入前文档。 */
+    void abortChunkedSourceInstall();
+    /** 源文档与元数据提交后进入预览/仅源码决策。 */
+    void completeSourcePhase(bool asyncLoad);
+    /** 仅源码或小文档同步预览完成：真实完成收尾并隐藏/完成主遮罩。 */
+    void finishLoadSessionSourceOnly(bool asyncLoad, bool deferPreview, bool alreadyPrepared = false);
+    /** 标记加载失败并清理遮罩/状态。 */
+    void failLoadSession(const QString& error);
+    /** 发出阶段信号并更新主遮罩步骤条/阶段说明。 */
+    void emitLoadStage(LoadStage stage, const QString& detail);
+    void updateLoadOverlayStage(LoadStage stage, const QString& detail);
+    /** 仅在异步入口且尚未发出时发出 loadFinished。 */
+    void maybeEmitLoadFinished(bool ok, const QString& error);
+    /** 源文档分片装入完成后的公共元数据提交。 */
+    void commitLoadedFileSource(bool asyncLoad);
+    /** 预览准备 worker 完成回调（GUI 线程应用图表/公式/切块并开始真实分块）。 */
+    void onPreviewPrepared(quint64 epoch, const QString& html, const QSet<QString>& allowedImagePaths);
     /** 生效的最短展示时长（显式设置 + QINGMO_LOADING_MIN_MS 覆盖）。 */
     int effectiveLoadingMinDisplayMs() const;
     /** 加载遮罩隐藏后，若窗口可见且焦点悬空则交还编辑器。 */
@@ -355,6 +427,38 @@ private:
     bool previewRenderingActive_ = false;
     bool loadingInProgress_ = false;
     int loadingMinDisplayMs_ = kDefaultLoadingMinDisplayMs;
+
+    // 异步加载流水线状态（阶段机 / 纪元 / 取消令牌 / 分片装入 / 预览准备）
+    quint64 loadEpoch_ = 0;
+    std::shared_ptr<std::atomic_bool> loadCancel_;
+    bool loadInFlight_ = false;
+    bool loadAsync_ = false;
+    bool loadHandoffDone_ = false;
+    bool loadFinishedEmitted_ = false;
+    bool loadSessionActive_ = false;
+    bool loadTextFromMeta_ = false;
+    LoadStage loadStage_ = LoadStage::Idle;
+    QString loadFileName_;
+    QString loadDetail_;
+    qint64 loadByteSize_ = 0;
+    TextFileData pendingLoadData_;
+    QString pendingLoadPath_;
+    bool pendingLoadUntitled_ = false;
+    bool sourceInstallActive_ = false;
+    bool sourceInstallBackupValid_ = false;
+    bool sourceInstallBackupModified_ = false;
+    QString sourceInstallBackupText_;
+    int sourceInstallOffset_ = 0;
+    quint64 sourceInstallEpoch_ = 0;
+    QTimer sourceInstallTimer_;
+    quint64 buildEpoch_ = 0;
+    bool previewPrepInFlight_ = false;
+    bool previewPrepIsLoad_ = false;
+    quint64 previewPrepEpoch_ = 0;
+    std::shared_ptr<std::atomic_bool> previewPrepCancel_;
+    bool hiddenByUser_ = false;
+    bool buildPausedHidden_ = false;
+    bool previewDeferredHidden_ = false;
 
     // 超大文档分块渲染状态
     QTextDocument* buildDoc_ = nullptr;
@@ -473,3 +577,4 @@ private:
 } // namespace qingmo
 
 Q_DECLARE_METATYPE(qingmo::DocumentTab::ViewMode)
+Q_DECLARE_METATYPE(qingmo::DocumentTab::LoadStage)

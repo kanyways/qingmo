@@ -1548,7 +1548,6 @@ void MainWindow::openFile(const QString& path)
     if (tab == currentTab()) {
         metaLabel_->setText(tab->metaLabel());
         updateWindowTitle();
-        tab->refreshAnalysis();
     }
     tab->editor()->setFocus();
     statusBar()->showMessage(QStringLiteral("已打开：") + abs, 3000);
@@ -3712,6 +3711,16 @@ void MainWindow::refreshKnowledgeIndex()
 {
     workspaceIndex_.rebuild();
     refreshKnowledge();
+    // 显式刷新索引后按需重渲染已开标签页的嵌入内容（setWorkspaceIndex 同指针不再触发全量重渲染）
+    if (tabs_) {
+        for (int i = 0; i < tabs_->count(); ++i) {
+            if (DocumentTab* tab = tabAt(i)) {
+                if (tab->isEmbedPreviewEnabled() && !tab->filePath().isEmpty()) {
+                    tab->refreshPreview(false);
+                }
+            }
+        }
+    }
     statusBar()->showMessage(QStringLiteral("知识库索引已刷新：%1 篇笔记")
                                  .arg(workspaceIndex_.snapshot().notes.size()),
                              3000);

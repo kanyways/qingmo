@@ -58,10 +58,14 @@
 #include <QTextTableFormat>
 #include <QUuid>
 #include <QVBoxLayout>
+#include <QFutureWatcher>
+#include <QtConcurrent/QtConcurrentRun>
 
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <limits>
+#include <memory>
 
 namespace qingmo {
 
@@ -78,6 +82,21 @@ QString formatLoadSize(qint64 bytes)
     }
     return QStringLiteral("%1 MB").arg(QString::number(bytes / (1024.0 * 1024.0), 'f', 1));
 }
+
+/** 异步装入源文档时启用时间片分片的字符阈值（更小文档直接同步装入足够快）。 */
+constexpr int kChunkedInstallMinChars = 128 * 1024;
+/** 分片装入每片的目标字符数（按 4ms 时间片让出事件循环）。 */
+constexpr int kChunkedInstallChunkChars = 8 * 1024;
+/** 预览准备 worker 的返回值（Markdown 解析 + 主题结构/图片净化，纯值传递）。 */
+struct PreviewPrepResult {
+    QString html;
+    QSet<QString> allowedImagePaths;
+};
+/** 异步统计/大纲 worker 的返回值。 */
+struct AsyncAnalysisResult {
+    Stats stats;
+    QVector<Heading> headings;
+};
 
 bool isVoidHtmlTag(const QString& name)
 {
@@ -312,6 +331,8 @@ constexpr qint64 kPreviewMaxImagePixels = 64000000;
 constexpr qint64 kPreviewImageCacheBudget = 64 * 1024 * 1024;
 /** 滚动同步标题锚点最多处理的编辑器块数；超过后仅按比例映射，避免超大文档整篇布局卡顿。 */
 constexpr int kScrollSyncMaxAnchorBlocks = 12000;
+/** 滚动同步标题锚点最多处理的字符数；超过后降级为比例映射，避免强制整篇布局造成长帧阻塞。 */
+constexpr int kScrollSyncMaxAnchorChars = 128 * 1024;
 
 /** 返回目录的规范路径；目录不存在时退回清理后的绝对路径。 */
 QString canonicalDirectoryPath(const QString& dirPath)
@@ -1653,6 +1674,9 @@ DocumentTab::DocumentTab(QWidget* parent)
     qRegisterMetaType<ViewMode>("ViewMode");
     qRegisterMetaType<ViewMode>("DocumentTab::ViewMode");
     qRegisterMetaType<ViewMode>("qingmo::DocumentTab::ViewMode");
+    qRegisterMetaType<LoadStage>("LoadStage");
+    qRegisterMetaType<LoadStage>("DocumentTab::LoadStage");
+    qRegisterMetaType<LoadStage>("qingmo::DocumentTab::LoadStage");
     buildUi();
     editor_->setWikiLinkProvider([this]() -> QStringList {
         QStringList names;
@@ -1698,7 +1722,52 @@ DocumentTab::DocumentTab(QWidget* parent)
     connect(&buildTimer_, &QTimer::timeout, this, &DocumentTab::onBuildChunk);
 
     loadingHideTimer_.setSingleShot(true);
-    connect(&loadingHideTimer_, &QTimer::timeout, this, &DocumentTab::hideLoadOverlayNow);
+    connect(&loadingHideTimer_, &QTimer::timeout, this, [this]() {
+        completeLoadOverlayWithCheck();
+    });
+
+    sourceInstallTimer_.setInterval(0);
+    connect(&sourceInstallTimer_, &QTimer::timeout, this, [this]() {
+        if (!sourceInstallActive_) {
+            sourceInstallTimer_.stop();
+            return;
+        }
+        if (sourceInstallEpoch_ != loadEpoch_ || (loadCancel_ && loadCancel_->load())) {
+            abortChunkedSourceInstall();
+            return;
+        }
+        const QString& text = pendingLoadData_.text;
+        QElapsedTimer budget;
+        budget.start();
+        int inserted = 0;
+        {
+            QSignalBlocker blocker(editor_);
+            QSignalBlocker docBlocker(editor_->document());
+            while (sourceInstallOffset_ < text.size() && (inserted == 0 || budget.elapsed() < 4)) {
+                const int count = qMin(kChunkedInstallChunkChars, text.size() - sourceInstallOffset_);
+                QTextCursor cursor(editor_->document());
+                cursor.movePosition(QTextCursor::End);
+                cursor.insertText(text.mid(sourceInstallOffset_, count));
+                sourceInstallOffset_ += count;
+                ++inserted;
+            }
+        }
+        if (sourceInstallOffset_ >= text.size()) {
+            sourceInstallTimer_.stop();
+            sourceInstallActive_ = false;
+            sourceInstallBackupValid_ = false;
+            sourceInstallBackupText_.clear();
+            {
+                QSignalBlocker blocker(editor_);
+                QSignalBlocker docBlocker(editor_->document());
+                editor_->document()->setUndoRedoEnabled(true);
+                editor_->document()->setModified(false);
+            }
+            loadingInProgress_ = false;
+            commitLoadedFileSource(true);
+            completeSourcePhase(true);
+        }
+    });
 
     connect(editor_, &CodeEditor::zoomRequested, this, &DocumentTab::zoomRequested);
     connect(editor_, &CodeEditor::filesDropped, this, [this](const QStringList& paths) {
@@ -1842,12 +1911,37 @@ void DocumentTab::buildUi()
     // 整页加载遮罩覆盖源码 + 预览；预览区进度遮罩只覆盖预览且不抢焦点
     loadingOverlay_ = new LoadingOverlay(this);
     loadingOverlay_->setObjectName(QStringLiteral("LoadingOverlay"));
+    loadingOverlay_->setPresentation(LoadingOverlay::Presentation::FullCard);
+    loadingOverlay_->setFocusOnShow(true);
     loadingOverlay_->setTheme(theme_);
+    connect(loadingOverlay_, &LoadingOverlay::visibilityChanged, this, [this](bool active) {
+        if (active) {
+            return;
+        }
+        if (loadOverlayActive_) {
+            loadOverlayActive_ = false;
+            loadingHideTimer_.stop();
+            restoreEditorFocusAfterOverlay();
+            emit loadingChanged(false);
+        }
+    });
 
     previewLoadingOverlay_ = new LoadingOverlay(preview_);
     previewLoadingOverlay_->setObjectName(QStringLiteral("PreviewLoadingOverlay"));
+    previewLoadingOverlay_->setPresentation(LoadingOverlay::Presentation::PreviewPill);
     previewLoadingOverlay_->setFocusOnShow(false);
     previewLoadingOverlay_->setTheme(theme_);
+}
+
+DocumentTab::~DocumentTab()
+{
+    // 通知仍在 worker 线程运行的任务尽快放弃；回调监听者随对象析构自动断开。
+    if (loadCancel_) {
+        loadCancel_->store(true);
+    }
+    if (previewPrepCancel_) {
+        previewPrepCancel_->store(true);
+    }
 }
 
 void DocumentTab::setTheme(const Theme& theme, bool refreshPreviewNow)
@@ -1909,8 +2003,8 @@ void DocumentTab::setTheme(const Theme& theme, bool refreshPreviewNow)
         return;
     }
 
-    if (buildDoc_) {
-        // 分帧构建进行中：放弃旧主题构建，按需以新主题重建
+    if (buildDoc_ || previewPrepInFlight_) {
+        // 分帧构建/后台解析进行中：放弃旧构建，按需以新主题重建
         cancelIncrementalBuild();
         if (refreshPreviewNow) {
             previewThemeDirty_ = false;
@@ -1982,7 +2076,7 @@ void DocumentTab::applyPendingThemeUpdates()
         return;
     }
     previewThemeDirty_ = false;
-    if (buildDoc_) {
+    if (buildDoc_ || previewPrepInFlight_) {
         cancelIncrementalBuild();
         refreshPreview(false);
         return;
@@ -2052,10 +2146,15 @@ void DocumentTab::setWorkspaceIndex(const WorkspaceIndex* index)
 {
     const bool pointerChanged = workspaceIndex_ != index;
     workspaceIndex_ = index;
+    if (!pointerChanged) {
+        // 同一索引指针：不再触发所有已开大文档重新渲染（消除打开文件时的 O(N²) 预处理）
+        return;
+    }
     if (!embedPreviewEnabled_ || untitled_ || filePath_.isEmpty()) {
         return;
     }
-    if (!pointerChanged && (!editor_ || editor_->document()->isEmpty())) {
+    if (!editor_ || editor_->document()->isEmpty()) {
+        // 空文档无需刷新；后续 loadFile 会直接使用新索引
         return;
     }
     refreshPreview(false);
@@ -2662,6 +2761,33 @@ void DocumentTab::resizeEvent(QResizeEvent* event)
     });
 }
 
+void DocumentTab::showEvent(QShowEvent* event)
+{
+    QWidget::showEvent(event);
+    hiddenByUser_ = false;
+    if (previewDeferredHidden_) {
+        previewDeferredHidden_ = false;
+        if (previewActive() && !untitled_ && !filePath_.isEmpty() && !loadingInProgress_
+            && editor_ && !editor_->document()->isEmpty()) {
+            refreshPreview(false);
+        }
+    }
+    if (buildPausedHidden_) {
+        buildPausedHidden_ = false;
+        if (buildDoc_) {
+            const int total = buildChunks_.size();
+            const int current = buildChunkIndex_;
+            const int pct = total > 0 ? qMin(99, (100 * current) / total) : 0;
+            if (previewLoadingOverlay_) {
+                previewLoadingOverlay_->showProgress(
+                    QStringLiteral("正在渲染预览 %1/%2").arg(current).arg(total), pct,
+                    QStringLiteral("分块生成预览，界面保持可操作"));
+            }
+            buildTimer_.start();
+        }
+    }
+}
+
 void DocumentTab::hideEvent(QHideEvent* event)
 {
     if (hasActiveIrEdit()) {
@@ -2669,6 +2795,15 @@ void DocumentTab::hideEvent(QHideEvent* event)
         if (!commitIrBlockEdit(&err) && !err.isEmpty()) {
             emit statusMessage(err);
         }
+    }
+    hiddenByUser_ = true;
+    if (loadInFlight_) {
+        // 加载尚未完成（读取/装入/预览准备）时隐藏标签：取消本次加载事务并丢弃过期 worker 结果
+        cancelLoad();
+    } else if (buildTimer_.isActive()) {
+        // 已装入文档的后台标签：暂停真实分块，激活时从当前位置继续
+        buildTimer_.stop();
+        buildPausedHidden_ = true;
     }
     QWidget::hideEvent(event);
 }
@@ -2747,6 +2882,10 @@ void DocumentTab::applyPreviewVisible(bool visible)
         return;
     }
     if (!visible) {
+        if (loadInFlight_) {
+            // 切到纯源码模式：取消活跃加载事务，丢弃过期 worker 结果，不残留遮罩/中间文档
+            cancelLoad();
+        }
         // 隐藏预览（进入纯源码）前记录预览滚动比例，返回分屏时恢复
         savePreviewScrollRatioForModes();
         pendingLayoutRestoreRatio_ = -1.0;
@@ -3207,6 +3346,13 @@ void DocumentTab::onTextChanged()
     if (loadingInProgress_) {
         return;
     }
+    if (loadInFlight_) {
+        // 编辑打断加载：取消当前加载纪元并丢弃过期 worker 结果
+        cancelLoad();
+    } else if (loadSessionActive_ && !loadHandoffDone_) {
+        loadSessionActive_ = false;
+    }
+    loadTextFromMeta_ = false;
     invalidateScrollSyncAnchors();
     irModelDirty_ = true;
     const int chars = editor_->document()->characterCount();
@@ -3277,17 +3423,46 @@ void DocumentTab::onBuildChunk()
         buildTimer_.stop();
         return;
     }
+    if (hiddenByUser_) {
+        // 后台/隐藏标签暂停真实分块，激活时从当前位置继续
+        buildTimer_.stop();
+        buildPausedHidden_ = true;
+        return;
+    }
     QElapsedTimer budget;
     budget.start();
     QTextCursor cursor(buildDoc_);
     cursor.movePosition(QTextCursor::End);
     int inserted = 0;
-    while (buildChunkIndex_ < buildChunks_.size() && (inserted == 0 || budget.elapsed() < 12)) {
-        // 在已有内容后插入新片段前先另起一段，避免块级 HTML 接到上一块末尾被合并
-        if (buildChunkIndex_ > 0) {
-            cursor.insertBlock();
+    while (buildChunkIndex_ < buildChunks_.size()) {
+        // 单个大块 insertHtml 自身可能耗十几毫秒：首块后若已超出短预算立即让出事件循环
+        if (inserted > 0 && budget.elapsed() >= 4) {
+            break;
         }
-        cursor.insertHtml(buildChunks_.at(buildChunkIndex_++));
+        // 在已有内容后插入新片段前先另起一段；若分片以标题开头，预置标题块格式
+        // 以抵消 QTextCursor 插入首块继承当前块格式的行为（避免分片起点标题退化为正文）。
+        const QString& chunk = buildChunks_.at(buildChunkIndex_++);
+        if (buildChunkIndex_ > 1) {
+            int pos = 0;
+            while (pos < chunk.size() && chunk.at(pos).isSpace()) {
+                ++pos;
+            }
+            int headingLevel = 0;
+            if (pos + 2 < chunk.size() && chunk.at(pos) == QLatin1Char('<')
+                && (chunk.at(pos + 1) == QLatin1Char('h') || chunk.at(pos + 1) == QLatin1Char('H'))
+                && chunk.at(pos + 2).isDigit()) {
+                const int level = chunk.at(pos + 2).digitValue();
+                if (level >= 1 && level <= 6) {
+                    headingLevel = level;
+                }
+            }
+            QTextBlockFormat blockFormat;
+            if (headingLevel > 0) {
+                blockFormat.setHeadingLevel(headingLevel);
+            }
+            cursor.insertBlock(blockFormat);
+        }
+        cursor.insertHtml(chunk);
         ++inserted;
     }
     if (buildChunkIndex_ >= buildChunks_.size()) {
@@ -3463,6 +3638,7 @@ void DocumentTab::updatePreviewInternal(bool manual)
 
 void DocumentTab::startIncrementalPreview(bool manual)
 {
+    const bool loadMode = loadInFlight_ && loadSessionActive_ && !loadHandoffDone_;
     cancelIncrementalBuild();
     if (!manual && !previewActive()) {
         previewDirty_ = true;
@@ -3481,31 +3657,18 @@ void DocumentTab::startIncrementalPreview(bool manual)
         showPreviewRenderingNotice();
     }
 
-    // 预览区遮罩先进入不确定准备态，待分块完成后切换为确定性进度
+    // 非加载路径：预览区胶囊先进入不确定准备态；加载路径由主遮罩覆盖到交棒时再显示胶囊
     previewRenderingActive_ = true;
-    if (previewLoadingOverlay_) {
+    if (!loadMode && previewLoadingOverlay_) {
         previewLoadingOverlay_->showIndeterminate(QStringLiteral("正在准备预览…"),
                                                   QStringLiteral("正在解析 Markdown 并生成预览内容"));
     }
     emit previewRenderingChanged(true);
 
-    const QString text = editor_->toPlainText();
+    const QString text = (loadMode && loadTextFromMeta_ && !meta_.text.isEmpty())
+                             ? meta_.text
+                             : editor_->toPlainText();
     const QString renderSource = preprocessEmbeds(text);
-    QHash<QUrl, QImage> resources;
-    QSet<QString> allowedImagePaths;
-    RenderOptions renderOptions;
-    renderOptions.linkTaskCheckboxes = true;
-    renderOptions.darkTheme = theme_.dark;
-    const QString html = processMath(
-        processDiagrams(
-            applyThemeTokens(renderMarkdownToHtml(renderSource, renderOptions), &allowedImagePaths),
-            &resources),
-        &resources);
-
-    buildChunks_ = splitHtmlTopLevel(html, kPreviewChunkChars);
-    buildChunkIndex_ = 0;
-    buildManual_ = manual;
-    lastReportedProgress_ = 0;
 
     const QScrollBar* sb = preview_->verticalScrollBar();
     double scrollRatio = (sb && sb->maximum() > 0)
@@ -3518,6 +3681,75 @@ void DocumentTab::startIncrementalPreview(bool manual)
         buildPreserveRatio_ = true;
     }
     buildScrollRatio_ = scrollRatio;
+    buildChunkIndex_ = 0;
+    buildManual_ = manual;
+    lastReportedProgress_ = 0;
+    buildPausedHidden_ = false;
+
+    previewPrepCancel_ = std::make_shared<std::atomic_bool>(false);
+    const std::shared_ptr<std::atomic_bool> token = previewPrepCancel_;
+    const quint64 prepEpoch = buildEpoch_;
+    previewPrepInFlight_ = true;
+    previewPrepEpoch_ = prepEpoch;
+    previewPrepIsLoad_ = loadMode;
+
+    const Theme themeCopy = theme_;
+    const int fontPt = previewFontPt_;
+    const QString baseDir = baseDirectory();
+    RenderOptions renderOptions;
+    renderOptions.linkTaskCheckboxes = true;
+    renderOptions.darkTheme = themeCopy.dark;
+
+    auto* watcher = new QFutureWatcher<PreviewPrepResult>(this);
+    connect(watcher, &QFutureWatcher<PreviewPrepResult>::finished, this,
+            [this, watcher, prepEpoch]() {
+                const PreviewPrepResult result = watcher->result();
+                watcher->deleteLater();
+                if (prepEpoch != buildEpoch_ || !previewPrepInFlight_) {
+                    return;
+                }
+                onPreviewPrepared(prepEpoch, result.html, result.allowedImagePaths);
+            });
+    watcher->setFuture(QtConcurrent::run(
+        [renderSource, renderOptions, themeCopy, fontPt, baseDir, token]() {
+            PreviewPrepResult result;
+            if (token && token->load()) {
+                return result;
+            }
+            QString html = renderMarkdownToHtml(renderSource, renderOptions);
+            if (token && token->load()) {
+                return PreviewPrepResult();
+            }
+            html = applyThemeHtmlStructure(html, themeCopy, fontPt);
+            QSet<QString> allowed;
+            const QString mutedColor = themeCopy.previewMuted.isValid()
+                ? themeCopy.previewMuted.name()
+                : QStringLiteral("#6E7781");
+            html = sanitizePreviewImageTags(html, baseDir, mutedColor, &allowed);
+            const QString textColor = themeCopy.previewText.isValid()
+                ? themeCopy.previewText.name()
+                : QStringLiteral("#1F2328");
+            html = wrapLocalImagesInHtml(html, textColor);
+            result.html = html;
+            result.allowedImagePaths = allowed;
+            return result;
+        }));
+}
+
+void DocumentTab::onPreviewPrepared(quint64 epoch, const QString& htmlIn,
+                                    const QSet<QString>& allowedImagePaths)
+{
+    if (epoch != buildEpoch_ || !previewPrepInFlight_) {
+        return;
+    }
+    previewPrepInFlight_ = false;
+    const bool loadPrep = previewPrepIsLoad_;
+    previewPrepIsLoad_ = false;
+
+    QHash<QUrl, QImage> resources;
+    QString html = processMath(processDiagrams(htmlIn, &resources), &resources);
+    buildChunks_ = splitHtmlTopLevel(html, kPreviewChunkChars);
+    buildChunkIndex_ = 0;
 
     const QString baseDir = baseDirectory();
     buildDoc_ = new PreviewDocument(baseDir, allowedImagePaths, this);
@@ -3529,23 +3761,44 @@ void DocumentTab::startIncrementalPreview(bool manual)
         buildDoc_->addResource(QTextDocument::ImageResource, it.key(), it.value());
     }
 
+    if (loadPrep && loadInFlight_ && !loadHandoffDone_) {
+        // 真实准备完成：交棒预览胶囊，主遮罩在此之后才淡出隐藏
+        loadInFlight_ = false;
+        loadHandoffDone_ = true;
+        emitLoadStage(LoadStage::FillingPreview, QStringLiteral("正在渲染预览"));
+        finishLoadOverlay(true);
+        maybeEmitLoadFinished(true, QString());
+    } else if (loadSessionActive_ && !loadInFlight_) {
+        emitLoadStage(LoadStage::FillingPreview, QStringLiteral("正在渲染预览"));
+    }
+
     if (buildChunks_.isEmpty()) {
         finishIncrementalBuild();
         return;
     }
     const int totalChunks = buildChunks_.size();
     if (previewLoadingOverlay_) {
-        previewLoadingOverlay_->showProgress(QStringLiteral("正在渲染预览 0/%1").arg(totalChunks), 0,
-                                             QStringLiteral("分块生成预览，界面保持可操作"));
+        if (hiddenByUser_) {
+            previewLoadingOverlay_->hideNow();
+        } else {
+            previewLoadingOverlay_->showProgress(
+                QStringLiteral("正在渲染预览 0/%1").arg(totalChunks), 0,
+                QStringLiteral("分块生成预览，界面保持可操作"));
+        }
     }
     emit previewProgressChanged(0, 0, totalChunks);
     emit statusMessage(QStringLiteral("正在渲染预览…"));
+    if (hiddenByUser_) {
+        buildPausedHidden_ = true;
+        return;
+    }
     buildTimer_.start();
 }
 
 void DocumentTab::finishIncrementalBuild()
 {
     buildTimer_.stop();
+    buildPausedHidden_ = false;
     if (!buildDoc_) {
         if (previewLoadingOverlay_ && previewLoadingOverlay_->isActive()) {
             previewLoadingOverlay_->hideNow();
@@ -3554,7 +3807,14 @@ void DocumentTab::finishIncrementalBuild()
             previewRenderingActive_ = false;
             emit previewRenderingChanged(false);
         }
+        if (loadSessionActive_) {
+            emitLoadStage(LoadStage::Ready, QStringLiteral("已就绪"));
+            loadSessionActive_ = false;
+        }
         return;
+    }
+    if (loadSessionActive_) {
+        emitLoadStage(LoadStage::Finalize, QStringLiteral("正在准备预览"));
     }
     const int totalChunks = buildChunks_.size();
     QTextDocument* newDoc = buildDoc_;
@@ -3609,20 +3869,34 @@ void DocumentTab::finishIncrementalBuild()
     buildChunks_.clear();
     buildChunkIndex_ = 0;
     lastReportedProgress_ = -1;
-    if (previewLoadingOverlay_ && previewLoadingOverlay_->isActive()) {
-        if (totalChunks > 0) {
+
+    // 新文档安装、格式化与滚动恢复完成后才发 100%、渲染结束与完成态
+    const bool hasPreviewOverlay = previewLoadingOverlay_ && previewLoadingOverlay_->isActive();
+    if (totalChunks > 0) {
+        if (hasPreviewOverlay) {
             previewLoadingOverlay_->showProgress(
                 QStringLiteral("正在渲染预览 %1/%2").arg(totalChunks).arg(totalChunks), 100,
                 QStringLiteral("预览渲染完成"));
+        }
+        if (previewRenderingActive_) {
             emit previewProgressChanged(100, totalChunks, totalChunks);
-            previewLoadingOverlay_->hideAnimated(140);
-        } else {
-            previewLoadingOverlay_->hideNow();
         }
     }
     if (previewRenderingActive_) {
         previewRenderingActive_ = false;
         emit previewRenderingChanged(false);
+    }
+    if (hasPreviewOverlay) {
+        if (totalChunks > 0) {
+            previewLoadingOverlay_->showCompleted(QStringLiteral("预览已就绪"),
+                                                  QStringLiteral("预览渲染完成"));
+        } else {
+            previewLoadingOverlay_->hideNow();
+        }
+    }
+    if (loadSessionActive_) {
+        emitLoadStage(LoadStage::Ready, QStringLiteral("已就绪"));
+        loadSessionActive_ = false;
     }
     if (pendingHeading_.active) {
         QTimer::singleShot(0, this, [this]() { applyPendingPreviewScroll(); });
@@ -3631,7 +3905,15 @@ void DocumentTab::finishIncrementalBuild()
 
 void DocumentTab::cancelIncrementalBuild()
 {
+    ++buildEpoch_;
+    if (previewPrepCancel_) {
+        previewPrepCancel_->store(true);
+        previewPrepCancel_.reset();
+    }
+    previewPrepInFlight_ = false;
+    previewPrepIsLoad_ = false;
     buildTimer_.stop();
+    buildPausedHidden_ = false;
     if (buildDoc_) {
         delete buildDoc_;
         buildDoc_ = nullptr;
@@ -4112,6 +4394,16 @@ bool DocumentTab::ensureScrollSyncAnchors()
     }
 
     const int editorBlocks = edoc->blockCount();
+    const int edocChars = edoc->characterCount();
+    const int pdocChars = pdoc->characterCount();
+    if (editorBlocks > kScrollSyncMaxAnchorBlocks || edocChars > kScrollSyncMaxAnchorChars
+        || pdocChars > kScrollSyncMaxAnchorChars) {
+        // 大文档直接降级为比例映射：避免 pdoc->size() 强制整篇富文本布局造成长时间主线程阻塞
+        scrollAnchorsValid_ = false;
+        editorToPreviewAnchors_.clear();
+        previewToEditorAnchors_.clear();
+        return false;
+    }
     const int editorWidth = editor_->viewport()->width();
     const int editorLineSpacing = qRound(QFontMetricsF(editor_->font()).lineSpacing() * 100.0);
     const int editorRevision = edoc->revision();
@@ -4416,7 +4708,7 @@ QString DocumentTab::draftId() const
     return DraftStore::idForPath(filePath_);
 }
 
-void DocumentTab::showLoadOverlay(const QString& detail)
+void DocumentTab::showLoadOverlay(const QString& fileName, const QString& detail, int stageIndex)
 {
     if (!loadingOverlay_) {
         return;
@@ -4424,13 +4716,16 @@ void DocumentTab::showLoadOverlay(const QString& detail)
     loadingHideTimer_.stop();
     const bool wasActive = loadOverlayActive_;
     loadOverlayActive_ = true;
-    loadingOverlay_->showIndeterminate(QStringLiteral("正在加载文档…"), detail);
+    loadingOverlay_->setPresentation(LoadingOverlay::Presentation::FullCard);
+    loadingOverlay_->setFocusOnShow(true);
+    loadingOverlay_->setFileInfo(fileName, QFileInfo(fileName).suffix());
+    loadingOverlay_->setStage(stageIndex, 4, detail);
+    loadingOverlay_->showIndeterminate(QStringLiteral("正在打开文档"), detail);
     loadOverlayElapsed_.start();
     if (!wasActive) {
         emit loadingChanged(true);
     }
-    // 立即绘制一帧，让用户在大文档同步读取/解析前看到加载态（不派发用户输入）
-    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+    // 不调用 processEvents：让事件循环自然绘制遮罩首帧，避免重入
 }
 
 int DocumentTab::effectiveLoadingMinDisplayMs() const
@@ -4461,25 +4756,46 @@ void DocumentTab::restoreEditorFocusAfterOverlay()
 void DocumentTab::hideLoadOverlayNow()
 {
     loadingHideTimer_.stop();
-    const bool wasActive = loadOverlayActive_;
-    loadOverlayActive_ = false;
     if (loadingOverlay_ && (loadingOverlay_->isActive() || loadingOverlay_->isVisible())) {
         loadingOverlay_->hideNow();
     }
-    if (wasActive) {
+    if (loadOverlayActive_) {
+        loadOverlayActive_ = false;
         restoreEditorFocusAfterOverlay();
         emit loadingChanged(false);
     }
 }
 
-void DocumentTab::finishLoadOverlay()
+void DocumentTab::completeLoadOverlayWithCheck()
 {
     if (!loadOverlayActive_) {
         return;
     }
-    if (previewRenderingActive_) {
-        // 预览区进度遮罩已接管，避免整页遮罩遮挡
+    if (!loadingOverlay_ || !loadingOverlay_->isActive() || !isVisible()) {
         hideLoadOverlayNow();
+        return;
+    }
+    loadingOverlay_->setStage(3, 4, QStringLiteral("已就绪"));
+    loadingOverlay_->showCompleted(QStringLiteral("已就绪"), QStringLiteral("文档已准备就绪"));
+    // 完成态对勾停留/淡出结束后 LoadingOverlay 自身 hideNow，经 visibilityChanged 发出 loadingChanged(false)
+}
+
+void DocumentTab::finishLoadOverlay(bool handoffToPreview)
+{
+    if (!loadOverlayActive_) {
+        return;
+    }
+    loadingHideTimer_.stop();
+    if (handoffToPreview) {
+        if (!loadingOverlay_ || !loadingOverlay_->isActive()) {
+            hideLoadOverlayNow();
+            return;
+        }
+        if (!isVisible() || loadingOverlay_->isReduceMotion()) {
+            loadingOverlay_->hideNow();
+        } else {
+            loadingOverlay_->hideAnimated(120);
+        }
         return;
     }
     const int minMs = effectiveLoadingMinDisplayMs();
@@ -4488,7 +4804,367 @@ void DocumentTab::finishLoadOverlay()
         loadingHideTimer_.start(static_cast<int>(minMs - elapsed));
         return;
     }
+    completeLoadOverlayWithCheck();
+}
+
+void DocumentTab::emitLoadStage(LoadStage stage, const QString& detail)
+{
+    loadStage_ = stage;
+    loadDetail_ = detail;
+    emit loadStageChanged(stage, detail);
+    updateLoadOverlayStage(stage, detail);
+}
+
+void DocumentTab::updateLoadOverlayStage(LoadStage stage, const QString& detail)
+{
+    if (!loadingOverlay_ || !loadOverlayActive_ || loadingOverlay_->isFading()) {
+        return;
+    }
+    if (stage == LoadStage::Idle || stage == LoadStage::FillingPreview || stage == LoadStage::Finalize
+        || stage == LoadStage::Ready || stage == LoadStage::Failed || stage == LoadStage::Cancelled) {
+        return;
+    }
+    int index = 1;
+    switch (stage) {
+    case LoadStage::Queued:
+        index = 0;
+        break;
+    case LoadStage::Reading:
+    case LoadStage::SourceReady:
+        index = 1;
+        break;
+    case LoadStage::PreparingPreview:
+        index = 2;
+        break;
+    default:
+        index = 1;
+        break;
+    }
+    loadingOverlay_->setStage(index, 4, detail);
+    if (loadingOverlay_->isActive()) {
+        loadingOverlay_->showIndeterminate(QStringLiteral("正在打开文档"), detail);
+    }
+}
+
+void DocumentTab::maybeEmitLoadFinished(bool ok, const QString& error)
+{
+    if (!loadAsync_ || loadFinishedEmitted_) {
+        return;
+    }
+    loadFinishedEmitted_ = true;
+    emit loadFinished(ok, error);
+}
+
+void DocumentTab::beginLoadSession(const QString& fileName, qint64 byteSize, bool async,
+                                   const QString& detail, bool showMainOverlay)
+{
+    const bool oldAsyncInFlight = loadInFlight_ && loadAsync_ && !loadFinishedEmitted_;
+    if (sourceInstallActive_) {
+        abortChunkedSourceInstall();
+    }
+    ++loadEpoch_;
+    if (loadCancel_) {
+        loadCancel_->store(true);
+        loadCancel_.reset();
+    }
+    loadCancel_ = std::make_shared<std::atomic_bool>(false);
+    sourceInstallTimer_.stop();
+    previewTimer_.stop();
+    analysisTimer_.stop();
+    cancelIncrementalBuild();
+    pendingHeading_.active = false;
+    loadingInProgress_ = false;
+
+    loadInFlight_ = true;
+    loadAsync_ = async;
+    loadHandoffDone_ = false;
+    loadFinishedEmitted_ = false;
+    loadSessionActive_ = true;
+    loadStage_ = LoadStage::Idle;
+    loadFileName_ = fileName;
+    loadByteSize_ = byteSize;
+    loadDetail_ = detail;
+    loadTextFromMeta_ = false;
+    previewDeferredHidden_ = false;
+
+    if (oldAsyncInFlight) {
+        // 旧异步请求被新请求取代：发出结束信号，避免调用方悬挂（旧 epoch 结果随后被丢弃）
+        emit loadFinished(false, QStringLiteral("已被新的加载请求取消"));
+    }
+    if (loadOverlayActive_ && !showMainOverlay) {
+        hideLoadOverlayNow();
+    }
+    emitLoadStage(LoadStage::Queued, QStringLiteral("等待读取"));
+    if (showMainOverlay) {
+        showLoadOverlay(fileName, detail, 1);
+    }
+    emitLoadStage(LoadStage::Reading, detail);
+}
+
+void DocumentTab::installSourceSync(const QString& text)
+{
+    QSignalBlocker blocker(editor_);
+    QSignalBlocker docBlocker(editor_->document());
+    editor_->setPlainText(text);
+}
+
+void DocumentTab::startChunkedSourceInstall()
+{
+    sourceInstallActive_ = true;
+    sourceInstallEpoch_ = loadEpoch_;
+    sourceInstallOffset_ = 0;
+    sourceInstallBackupValid_ = true;
+    sourceInstallBackupText_ = editor_->toPlainText();
+    sourceInstallBackupModified_ = editor_->document()->isModified();
+    loadingInProgress_ = true;
+    if (highlighter_) {
+        highlighter_->setActive(false, false);
+        highlighterAttached_ = false;
+    }
+    {
+        QSignalBlocker blocker(editor_);
+        QSignalBlocker docBlocker(editor_->document());
+        editor_->document()->setUndoRedoEnabled(false);
+        editor_->document()->clear();
+    }
+    sourceInstallTimer_.start();
+}
+
+void DocumentTab::abortChunkedSourceInstall()
+{
+    sourceInstallTimer_.stop();
+    if (!sourceInstallActive_) {
+        return;
+    }
+    sourceInstallActive_ = false;
+    loadingInProgress_ = false;
+    if (sourceInstallBackupValid_) {
+        {
+            QSignalBlocker blocker(editor_);
+            QSignalBlocker docBlocker(editor_->document());
+            editor_->setPlainText(sourceInstallBackupText_);
+            editor_->document()->setModified(sourceInstallBackupModified_);
+        }
+    }
+    sourceInstallBackupValid_ = false;
+    sourceInstallBackupText_.clear();
+    updateLargeFilePolicy(true);
+}
+
+void DocumentTab::commitLoadedFileSource(bool asyncLoad)
+{
+    filePath_ = pendingLoadPath_;
+    untitled_ = pendingLoadUntitled_;
+    meta_ = pendingLoadData_;
+    previewPaused_ = false;
+    previewPlaceholder_ = true;
+    previewDirty_ = false;
+    invalidateScrollSyncAnchors();
+    headingCacheValid_ = false;
+    {
+        QSignalBlocker blocker(editor_);
+        QSignalBlocker docBlocker(editor_->document());
+        editor_->document()->setModified(false);
+    }
+    irModelDirty_ = true;
+    if (editor_->document()->characterCount() <= kInlineEditMaxChars + 1024) {
+        refreshIrModel();
+    }
+    updateLargeFilePolicy(true);
+    if (watcher_) {
+        watcher_->setFile(filePath_);
+    }
+    emit cursorPositionChanged(1, 1);
+    loadingInProgress_ = false;
+    if (asyncLoad) {
+        const int chars = editor_->document()->characterCount();
+        if (chars > kAnalysisMaxChars) {
+            refreshAnalysis();
+            return;
+        }
+        // 大文档统计/大纲移出 GUI 线程，避免装入后单帧阻塞
+        const QString analysisText = meta_.text;
+        const int revision = editor_->document()->revision();
+        const quint64 epoch = loadEpoch_;
+        auto* watcher = new QFutureWatcher<AsyncAnalysisResult>(this);
+        connect(watcher, &QFutureWatcher<AsyncAnalysisResult>::finished, this,
+                [this, watcher, epoch, revision]() {
+                    const AsyncAnalysisResult result = watcher->result();
+                    watcher->deleteLater();
+                    if (epoch != loadEpoch_ || !editor_
+                        || editor_->document()->revision() != revision) {
+                        return;
+                    }
+                    headingCache_ = result.headings;
+                    headingCacheRevision_ = revision;
+                    headingCacheValid_ = true;
+                    emit statsChanged(result.stats);
+                    emit headingsChanged(result.headings);
+                });
+        watcher->setFuture(QtConcurrent::run([analysisText]() {
+            AsyncAnalysisResult result;
+            result.stats = computeStats(analysisText);
+            result.headings = extractHeadings(analysisText);
+            return result;
+        }));
+    } else {
+        refreshAnalysis();
+    }
+}
+
+void DocumentTab::completeSourcePhase(bool asyncLoad)
+{
+    if (!previewActive()) {
+        previewDirty_ = true;
+        finishLoadSessionSourceOnly(asyncLoad, false);
+        return;
+    }
+    if (asyncLoad && !isVisible()) {
+        // 后台/隐藏标签：先完成源文档加载，预览延后到标签激活时再启动
+        previewDirty_ = true;
+        previewDeferredHidden_ = true;
+        finishLoadSessionSourceOnly(asyncLoad, true);
+        return;
+    }
+    if (!autoPreviewAllowed()) {
+        refreshPreview(false);
+        finishLoadSessionSourceOnly(asyncLoad, false);
+        return;
+    }
+    const int chars = editor_->document()->characterCount();
+    if (chars <= kSyncPreviewMaxChars) {
+        emitLoadStage(LoadStage::PreparingPreview, QStringLiteral("正在解析 Markdown"));
+        refreshPreview(false);
+        finishLoadSessionSourceOnly(asyncLoad, false, true);
+        return;
+    }
+    emitLoadStage(LoadStage::PreparingPreview, QStringLiteral("正在解析 Markdown"));
+    startIncrementalPreview(false);
+}
+
+void DocumentTab::finishLoadSessionSourceOnly(bool asyncLoad, bool deferPreview, bool alreadyPrepared)
+{
+    Q_UNUSED(alreadyPrepared);
+    loadInFlight_ = false;
+    loadHandoffDone_ = true;
+    emitLoadStage(LoadStage::Ready,
+                  deferPreview ? QStringLiteral("源文档已就绪") : QStringLiteral("已就绪"));
+    loadSessionActive_ = false;
+    if (asyncLoad) {
+        maybeEmitLoadFinished(true, QString());
+    }
+    finishLoadOverlay(false);
+}
+
+void DocumentTab::failLoadSession(const QString& error)
+{
+    sourceInstallTimer_.stop();
+    if (sourceInstallActive_) {
+        abortChunkedSourceInstall();
+    }
+    loadingInProgress_ = false;
+    loadInFlight_ = false;
+    loadSessionActive_ = false;
+    loadHandoffDone_ = true;
+    previewDeferredHidden_ = false;
+    emitLoadStage(LoadStage::Failed, error);
+    maybeEmitLoadFinished(false, error);
     hideLoadOverlayNow();
+}
+
+void DocumentTab::cancelLoad()
+{
+    const bool wasInFlight = loadInFlight_;
+    const bool wasSession = loadSessionActive_;
+    const bool wasAsync = loadAsync_;
+    ++loadEpoch_;
+    if (loadCancel_) {
+        loadCancel_->store(true);
+        loadCancel_.reset();
+    }
+    if (sourceInstallActive_) {
+        abortChunkedSourceInstall();
+    }
+    sourceInstallTimer_.stop();
+    previewTimer_.stop();
+    analysisTimer_.stop();
+    cancelIncrementalBuild();
+    pendingHeading_.active = false;
+    loadingInProgress_ = false;
+    loadInFlight_ = false;
+    loadSessionActive_ = false;
+    loadHandoffDone_ = true;
+    previewDeferredHidden_ = false;
+    if (wasInFlight || wasSession) {
+        emitLoadStage(LoadStage::Cancelled, QStringLiteral("已取消"));
+    }
+    if (wasInFlight && wasAsync) {
+        maybeEmitLoadFinished(false, QStringLiteral("已取消"));
+    }
+    hideLoadOverlayNow();
+}
+
+void DocumentTab::beginLoadFile(const QString& path)
+{
+    if (hasActiveIrEdit()) {
+        QString irErr;
+        if (!commitIrBlockEdit(&irErr)) {
+            emit statusMessage(irErr);
+            emitLoadStage(LoadStage::Failed, irErr);
+            emit loadFinished(false, irErr);
+            return;
+        }
+    }
+    const QFileInfo fi(path);
+    const qint64 fileSize = fi.exists() ? fi.size() : 0;
+    const QString fileName = fi.fileName().isEmpty() ? QStringLiteral("文档") : fi.fileName();
+    const QString detail = QStringLiteral("正在读取文件 · %1").arg(formatLoadSize(fileSize));
+    beginLoadSession(fileName, fileSize, true, detail, fi.exists() && fileSize >= kLargeFileLoadBytes);
+
+    const quint64 epoch = loadEpoch_;
+    const std::shared_ptr<std::atomic_bool> token = loadCancel_;
+    auto* watcher = new QFutureWatcher<LoadResult>(this);
+    connect(watcher, &QFutureWatcher<LoadResult>::finished, this, [this, watcher, epoch, token, path]() {
+        const LoadResult result = watcher->result();
+        watcher->deleteLater();
+        if (epoch != loadEpoch_ || !loadInFlight_ || (token && token->load())) {
+            return;
+        }
+        if (!result.ok) {
+            failLoadSession(result.error);
+            return;
+        }
+        const QString detailNow = QStringLiteral("正在读取文件 · %1").arg(formatLoadSize(loadByteSize_));
+        if (!loadOverlayActive_ && result.data.text.size() >= kLargeDocLoadChars) {
+            showLoadOverlay(loadFileName_, detailNow, 1);
+        }
+        pendingLoadData_ = result.data;
+        pendingLoadPath_ = QFileInfo(path).absoluteFilePath();
+        pendingLoadUntitled_ = false;
+        emitLoadStage(LoadStage::SourceReady, QStringLiteral("正在准备编辑与预览"));
+        loadTextFromMeta_ = true;
+        loadingInProgress_ = true;
+        if (pendingLoadData_.text.size() >= kChunkedInstallMinChars && isVisible()) {
+            startChunkedSourceInstall();
+        } else {
+            installSourceSync(pendingLoadData_.text);
+            commitLoadedFileSource(true);
+            completeSourcePhase(true);
+        }
+    });
+    watcher->setFuture(QtConcurrent::run([path, token]() -> LoadResult {
+        if (token && token->load()) {
+            LoadResult cancelled;
+            cancelled.error = QStringLiteral("已取消");
+            return cancelled;
+        }
+        LoadResult result = loadTextFile(path);
+        if (token && token->load()) {
+            result.ok = false;
+            result.error = QStringLiteral("已取消");
+        }
+        return result;
+    }));
 }
 
 bool DocumentTab::loadFile(const QString& path, QString* error)
@@ -4503,69 +5179,32 @@ bool DocumentTab::loadFile(const QString& path, QString* error)
             return false;
         }
     }
-    // 加载前停止本标签的防抖/分块定时器，避免同步加载期间旧回调或旧进度遮罩重入
-    previewTimer_.stop();
-    analysisTimer_.stop();
-    cancelIncrementalBuild();
-    pendingHeading_.active = false;
-
     const QFileInfo fi(path);
     const qint64 fileSize = fi.exists() ? fi.size() : 0;
     const QString fileName = fi.fileName().isEmpty() ? QStringLiteral("文档") : fi.fileName();
-    const QString detail = QStringLiteral("%1 · %2").arg(fileName, formatLoadSize(fileSize));
+    const QString detail = QStringLiteral("正在读取文件 · %1").arg(formatLoadSize(fileSize));
+    beginLoadSession(fileName, fileSize, false, detail, fi.exists() && fileSize >= kLargeFileLoadBytes);
 
     loadingInProgress_ = true;
-    bool loadOk = false;
-    QScopeGuard loadingGuard([this, &loadOk]() {
-        loadingInProgress_ = false;
-        if (!loadOk) {
-            hideLoadOverlayNow();
-        }
-    });
-    if (fileSize >= kLargeFileLoadBytes) {
-        showLoadOverlay(detail);
-    }
-
     const LoadResult result = loadTextFile(path);
     if (!result.ok) {
         if (error) {
             *error = result.error;
         }
+        failLoadSession(result.error);
         return false;
     }
     if (!loadOverlayActive_ && result.data.text.size() >= kLargeDocLoadChars) {
-        showLoadOverlay(detail);
+        showLoadOverlay(loadFileName_, detail, 1);
     }
-    filePath_ = QFileInfo(path).absoluteFilePath();
-    untitled_ = false;
-    meta_ = result.data;
-
-    previewPaused_ = false;
-    previewPlaceholder_ = true;
-    previewDirty_ = false;
-    invalidateScrollSyncAnchors();
-    headingCacheValid_ = false;
-    {
-        // 加载时避免触发一轮无意义的防抖渲染
-        QSignalBlocker blocker(editor_);
-        QSignalBlocker docBlocker(editor_->document());
-        editor_->setPlainText(meta_.text);
-    }
-    editor_->document()->setModified(false);
-    irModelDirty_ = true;
-    if (editor_->toPlainText().size() <= kInlineEditMaxChars + 1024) {
-        refreshIrModel();
-    }
-    updateLargeFilePolicy(true);
-    loadingInProgress_ = false;
-    refreshPreview(false);
-    refreshAnalysis();
-    if (watcher_) {
-        watcher_->setFile(filePath_);
-    }
-    emit cursorPositionChanged(1, 1);
-    loadOk = true;
-    finishLoadOverlay();
+    pendingLoadData_ = result.data;
+    pendingLoadPath_ = fi.absoluteFilePath();
+    pendingLoadUntitled_ = false;
+    emitLoadStage(LoadStage::SourceReady, QStringLiteral("正在准备编辑与预览"));
+    loadTextFromMeta_ = true;
+    installSourceSync(pendingLoadData_.text);
+    commitLoadedFileSource(false);
+    completeSourcePhase(false);
     return true;
 }
 
@@ -4578,23 +5217,12 @@ void DocumentTab::setUntitledText(const QString& text)
             return;
         }
     }
-    previewTimer_.stop();
-    analysisTimer_.stop();
-    cancelIncrementalBuild();
-    pendingHeading_.active = false;
-
     const bool large = text.size() >= kLargeDocLoadChars;
+    const qint64 byteSize = large ? text.toUtf8().size() : text.size();
+    const QString detail = QStringLiteral("正在准备编辑与预览 · %1").arg(formatLoadSize(byteSize));
+    beginLoadSession(QStringLiteral("文档"), byteSize, false, detail, large);
     loadingInProgress_ = true;
-    bool loadOk = false;
-    QScopeGuard loadingGuard([this, &loadOk]() {
-        loadingInProgress_ = false;
-        if (!loadOk) {
-            hideLoadOverlayNow();
-        }
-    });
-    if (large) {
-        showLoadOverlay(QStringLiteral("正在准备编辑与预览 · %1").arg(formatLoadSize(text.toUtf8().size())));
-    }
+    emitLoadStage(LoadStage::SourceReady, QStringLiteral("正在准备编辑与预览"));
 
     filePath_.clear();
     untitled_ = true;
@@ -4605,26 +5233,21 @@ void DocumentTab::setUntitledText(const QString& text)
     previewDirty_ = false;
     invalidateScrollSyncAnchors();
     headingCacheValid_ = false;
-    {
-        QSignalBlocker blocker(editor_);
-        QSignalBlocker docBlocker(editor_->document());
-        editor_->setPlainText(text);
-    }
+    installSourceSync(text);
     editor_->document()->setModified(false);
     irModelDirty_ = true;
-    if (editor_->toPlainText().size() <= kInlineEditMaxChars + 1024) {
+    if (editor_->document()->characterCount() <= kInlineEditMaxChars + 1024) {
         refreshIrModel();
     }
     updateLargeFilePolicy(true);
-    loadingInProgress_ = false;
-    refreshPreview(false);
-    refreshAnalysis();
     if (watcher_) {
         watcher_->clear();
     }
     emit cursorPositionChanged(1, 1);
-    loadOk = true;
-    finishLoadOverlay();
+    loadingInProgress_ = false;
+    loadTextFromMeta_ = true;
+    refreshAnalysis();
+    completeSourcePhase(false);
 }
 
 void DocumentTab::setTextFromDraft(const QString& text, int cursorPosition)
@@ -4636,42 +5259,28 @@ void DocumentTab::setTextFromDraft(const QString& text, int cursorPosition)
             return;
         }
     }
-    previewTimer_.stop();
-    analysisTimer_.stop();
-    cancelIncrementalBuild();
-    pendingHeading_.active = false;
-
     const bool large = text.size() >= kLargeDocLoadChars;
+    const qint64 byteSize = large ? text.toUtf8().size() : text.size();
+    const QString detail = QStringLiteral("正在准备编辑与预览 · %1").arg(formatLoadSize(byteSize));
+    beginLoadSession(QStringLiteral("文档"), byteSize, false, detail, large);
     loadingInProgress_ = true;
-    bool loadOk = false;
-    QScopeGuard loadingGuard([this, &loadOk]() {
-        loadingInProgress_ = false;
-        if (!loadOk) {
-            hideLoadOverlayNow();
-        }
-    });
-    if (large) {
-        showLoadOverlay(QStringLiteral("正在准备编辑与预览 · %1").arg(formatLoadSize(text.toUtf8().size())));
-    }
+    emitLoadStage(LoadStage::SourceReady, QStringLiteral("正在准备编辑与预览"));
 
     previewPaused_ = false;
     previewPlaceholder_ = true;
     previewDirty_ = false;
     invalidateScrollSyncAnchors();
     headingCacheValid_ = false;
-    {
-        QSignalBlocker blocker(editor_);
-        QSignalBlocker docBlocker(editor_->document());
-        editor_->setPlainText(text);
-    }
+    installSourceSync(text);
     updateLargeFilePolicy(true);
     irModelDirty_ = true;
-    if (editor_->toPlainText().size() <= kInlineEditMaxChars + 1024) {
+    if (editor_->document()->characterCount() <= kInlineEditMaxChars + 1024) {
         refreshIrModel();
     }
     loadingInProgress_ = false;
-    refreshPreview(false);
+    loadTextFromMeta_ = false;
     refreshAnalysis();
+    completeSourcePhase(false);
     editor_->document()->setModified(true);
     setCursorPosition(cursorPosition);
     if (watcher_) {
@@ -4681,8 +5290,6 @@ void DocumentTab::setTextFromDraft(const QString& text, int cursorPosition)
             watcher_->setFile(filePath_);
         }
     }
-    loadOk = true;
-    finishLoadOverlay();
 }
 
 QString DocumentTab::saveImageToAssets(const QImage& image, QString* markdownPath, QString* error)
@@ -5152,6 +5759,12 @@ bool DocumentTab::setIrModeEnabled(bool enabled, QString* reason)
         return true;
     }
     QString why;
+    if (loadInFlight_) {
+        // 切模式取消当前加载纪元，丢弃过期 worker 结果
+        cancelLoad();
+    } else if (previewPrepInFlight_ || buildDoc_) {
+        cancelIncrementalBuild();
+    }
     if (!canEnterIrMode(&why)) {
         if (reason) {
             *reason = why;
