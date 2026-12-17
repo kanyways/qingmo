@@ -382,9 +382,11 @@ private:
     /** 预览视口尺寸变化后调用：更新列宽并在需要时防抖重渲染图表。 */
     void handlePreviewViewportResized();
     /** 把 HTML 中的 mermaid 代码块渲染为图片并收集文档图片资源。 */
-    QString processDiagrams(const QString& html, QHash<QUrl, QImage>* resources);
+    QString processDiagrams(const QString& html, QHash<QUrl, QImage>* resources,
+                            bool resetTransientState = true);
     /** 把 HTML 中的 LaTeX 数学公式渲染为图片并收集文档图片资源（失败保留原样式文本）。 */
-    QString processMath(const QString& html, QHash<QUrl, QImage>* resources);
+    QString processMath(const QString& html, QHash<QUrl, QImage>* resources,
+                        bool resetTransientState = true);
     /** 点击预览中的 Mermaid 图表链接：按当前主题高清重渲染并打开查看器。 */
     void openDiagramViewer(const QString& key);
     /** 点击预览中的本地图片链接：加载原始像素图片并打开查看器。 */
@@ -632,6 +634,9 @@ private:
     int previewFontPt_ = 11;
     /** Mermaid 渲染图缓存（key = 源码 + 主题 + 宽度哈希）。 */
     QHash<QString, QImage> diagramCache_;
+    QHash<QString, QImage> mathCache_;
+    bool buildProcessMediaPerChunk_ = false;
+    bool buildMediaFirstChunk_ = false;
     /** 当前预览中 Mermaid 图表 key -> 原始源码；每次刷新重建，供点击时高清重渲染。 */
     QHash<QString, QString> diagramSources_;
     /** 最近一次预览渲染图表使用的逻辑最大宽度；用于窗口变窄时触发重渲染。 */

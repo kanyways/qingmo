@@ -472,6 +472,7 @@ private slots:
     void embedPreviewExpandsNotesBlocksAndFailsSafely();
     void embedPreviewSkipsCodeAndKeepsTaskMapping();
     void embedPreviewIncrementalChunkPath();
+    void incrementalPreviewDefersMathRendering();
     void previewTocCalloutsAndSizedImages();
     void previewCodeHighlightThemeAware();
     void previewWikiLinkCompletion();
@@ -1830,6 +1831,69 @@ void TestDocumentTab::previewHidesFrontMatterWhileKeepingSourceAndOutline()
         break;
     }
     QVERIFY(foundHeading);
+}
+
+void TestDocumentTab::incrementalPreviewDefersMathRendering()
+{
+    DocumentTab tab;
+    QVERIFY(showTab(tab));
+
+    // 构造 >64K 的大量公式文档：增量路径应逐块渲染公式并让出事件循环，而不是一次性同步渲染全部公式
+    QString md;
+    md.reserve(120 * 1024);
+    for (int i = 0; i < 2200; ++i) {
+        md += QStringLiteral("段落 %1：含公式 $x^2 + y^2 = z^2$ 的增量预览内容。").arg(i);
+        if (i % 100 == 0) {
+            md += QStringLiteral(" 独立公式 $a_{%1}$").arg(i);
+        }
+        md += QStringLiteral("\n\n");
+    }
+    md += QStringLiteral("```mermaid\ngraph TD\n  A[开始] --> B[结束]\n```\n");
+    QVERIFY(md.size() > DocumentTab::kSyncPreviewMaxChars);
+
+    QElapsedTimer clock;
+    clock.start();
+    qint64 lastTick = clock.elapsed();
+    qint64 maxGap = 0;
+    int ticks = 0;
+    QTimer heartbeat;
+    heartbeat.setInterval(10);
+    connect(&heartbeat, &QTimer::timeout, this, [&]() {
+        const qint64 now = clock.elapsed();
+        maxGap = qMax(maxGap, now - lastTick);
+        lastTick = now;
+        ++ticks;
+    });
+    heartbeat.start();
+
+    tab.setUntitledText(md);
+    QCoreApplication::processEvents();
+    QTRY_VERIFY_WITH_TIMEOUT(tab.isPreviewRendering(), 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(!tab.isPreviewRendering(), 30000);
+    heartbeat.stop();
+    QTRY_VERIFY_WITH_TIMEOUT(tab.preview()->toPlainText().contains(QStringLiteral("段落 2199")), 10000);
+    QVERIFY(!tab.preview()->toPlainText().contains(QStringLiteral("已暂停自动预览")));
+
+    const QVector<QString> mathNames = previewMathImageNames(tab);
+    QVERIFY2(mathNames.size() >= 1000, qPrintable(QStringLiteral("math images=%1").arg(mathNames.size())));
+    // 相同公式复用 mathCache_，资源以同一 qingmo-math:// URL 注册且可解析
+    const QImage mathImage = tab.preview()->document()
+                                 ->resource(QTextDocument::ImageResource, QUrl(mathNames.first()))
+                                 .value<QImage>();
+    QVERIFY(!mathImage.isNull());
+    bool hasDiagram = false;
+    for (const QString& name : previewImageNames(tab)) {
+        if (QUrl(name).scheme() == QLatin1String("qingmo-diagram")) {
+            hasDiagram = true;
+            break;
+        }
+    }
+    QVERIFY2(hasDiagram, "增量分块路径中的 Mermaid 图表应保留并注册资源");
+    QVERIFY2(ticks >= 3, qPrintable(QStringLiteral("ticks=%1").arg(ticks)));
+    QVERIFY2(maxGap < 500,
+             qPrintable(QStringLiteral("incremental math build blocked UI %1 ms (ticks=%2)")
+                            .arg(maxGap)
+                            .arg(ticks)));
 }
 
 void TestDocumentTab::previewTocCalloutsAndSizedImages()

@@ -2886,10 +2886,13 @@ bool DocumentTab::recolorPreviewInPlace(const Theme& oldTheme, const Theme& newT
     return true;
 }
 
-QString DocumentTab::processDiagrams(const QString& html, QHash<QUrl, QImage>* resources)
+QString DocumentTab::processDiagrams(const QString& html, QHash<QUrl, QImage>* resources,
+                                     bool resetTransientState)
 {
-    diagramMaxWidthUsed_ = 0.0;
-    diagramSources_.clear();
+    if (resetTransientState) {
+        diagramMaxWidthUsed_ = 0.0;
+        diagramSources_.clear();
+    }
     if (!html.contains(QStringLiteral("language-mermaid"))) {
         return html;
     }
@@ -2908,7 +2911,8 @@ QString DocumentTab::processDiagrams(const QString& html, QHash<QUrl, QImage>* r
     style.fontSizePx = qMax(12, qRound(previewFontPt_ * 96.0 / 72.0));
     style.scale = 2.0;
     style.maxWidth = diagramMaxWidth();
-    diagramMaxWidthUsed_ = style.maxWidth;
+    diagramMaxWidthUsed_ = resetTransientState ? style.maxWidth
+                                               : qMax(diagramMaxWidthUsed_, style.maxWidth);
 
     QString out;
     out.reserve(html.size());
@@ -2976,10 +2980,13 @@ QString DocumentTab::processDiagrams(const QString& html, QHash<QUrl, QImage>* r
     return out;
 }
 
-QString DocumentTab::processMath(const QString& html, QHash<QUrl, QImage>* resources)
+QString DocumentTab::processMath(const QString& html, QHash<QUrl, QImage>* resources,
+                                 bool resetTransientState)
 {
-    previewHasMath_ = false;
-    mathMaxWidthUsed_ = 0.0;
+    if (resetTransientState) {
+        previewHasMath_ = false;
+        mathMaxWidthUsed_ = 0.0;
+    }
     if (!html.contains(QStringLiteral("math-inline"))
         && !html.contains(QStringLiteral("math-display"))) {
         return html;
@@ -3016,28 +3023,41 @@ QString DocumentTab::processMath(const QString& html, QHash<QUrl, QImage>* resou
         const int irSourceIndex = (display && irRenderContext_)
             ? extractIrMarkerIndex(m.captured(0)) : -1;
         const MathStyle& style = display ? displayStyle : baseStyle;
-        const MathResult result = renderMath(source, style, display);
-        if (!result.ok || result.image.isNull()) {
-            // 渲染失败：保留 markdownrenderer 生成的原始样式文字，不显示破图
-            if (irSourceIndex >= 0) {
-                QString original = stripIrMarkerAttr(m.captured(0));
-                const int openEnd = original.indexOf(QLatin1Char('>'));
-                if (openEnd >= 0) {
-                    original.insert(openEnd + 1, irAnchorMarkup(irSourceIndex));
+        const QString cacheKey = (display ? QStringLiteral("D|") : QStringLiteral("I|")) + source
+            + QLatin1Char('|') + style.foreground.name() + QLatin1Char('|') + style.fontFamily
+            + QLatin1Char('|') + QString::number(style.fontSizePx)
+            + QLatin1Char('|') + QString::number(style.maxWidth, 'g', 17)
+            + QLatin1Char('|') + QString::number(style.dpiScale, 'g', 17);
+        QImage renderedImage = mathCache_.value(cacheKey);
+        if (renderedImage.isNull()) {
+            const MathResult result = renderMath(source, style, display);
+            if (!result.ok || result.image.isNull()) {
+                // 渲染失败：保留 markdownrenderer 生成的原始样式文字，不显示破图
+                if (irSourceIndex >= 0) {
+                    QString original = stripIrMarkerAttr(m.captured(0));
+                    const int openEnd = original.indexOf(QLatin1Char('>'));
+                    if (openEnd >= 0) {
+                        original.insert(openEnd + 1, irAnchorMarkup(irSourceIndex));
+                    }
+                    irMathFailureIndices_.insert(irSourceIndex);
+                    out += original;
+                } else {
+                    out += m.captured(0);
                 }
-                irMathFailureIndices_.insert(irSourceIndex);
-                out += original;
-            } else {
-                out += m.captured(0);
+                continue;
             }
-            continue;
+            renderedImage = result.image;
+            if (mathCache_.size() >= 512) {
+                mathCache_.clear();
+            }
+            mathCache_.insert(cacheKey, renderedImage);
         }
         if (irSourceIndex >= 0) {
             irMathImageIndices_.insert(irSourceIndex);
         }
         const qreal dpr = style.dpiScale;
-        const int logicalW = qMax(1, qRound(result.image.width() / dpr));
-        const int logicalH = qMax(1, qRound(result.image.height() / dpr));
+        const int logicalW = qMax(1, qRound(renderedImage.width() / dpr));
+        const int logicalH = qMax(1, qRound(renderedImage.height() / dpr));
         const QString keySource = (display ? QStringLiteral("D|") : QStringLiteral("I|")) + source
             + QLatin1Char('|') + style.foreground.name() + QLatin1Char('|') + style.fontFamily
             + QLatin1Char('|') + QString::number(style.fontSizePx) + QLatin1Char('|')
@@ -3048,7 +3068,7 @@ QString DocumentTab::processMath(const QString& html, QHash<QUrl, QImage>* resou
             QCryptographicHash::hash(keySource.toUtf8(), QCryptographicHash::Sha1).toHex());
         const QString urlText = QStringLiteral("qingmo-math://") + key;
         if (resources) {
-            resources->insert(QUrl(urlText), result.image);
+            resources->insert(QUrl(urlText), renderedImage);
         }
         const QString img = QStringLiteral(
             "<img src=\"%1\" width=\"%2\" height=\"%3\" alt=\"数学公式\" style=\"vertical-align:middle;\" />")
@@ -3065,7 +3085,8 @@ QString DocumentTab::processMath(const QString& html, QHash<QUrl, QImage>* resou
     }
     out += html.mid(last);
     if (previewHasMath_) {
-        mathMaxWidthUsed_ = baseStyle.maxWidth;
+        mathMaxWidthUsed_ = resetTransientState ? baseStyle.maxWidth
+                                                : qMax(mathMaxWidthUsed_, baseStyle.maxWidth);
     }
     return out;
 }
@@ -4099,8 +4120,19 @@ void DocumentTab::onBuildChunk()
         }
         // 在已有内容后插入新片段前先另起一段；若分片以标题开头，预置标题块格式
         // 以抵消 QTextCursor 插入首块继承当前块格式的行为（避免分片起点标题退化为正文）。
-        const QString& chunk = buildChunks_.at(buildChunkIndex_++);
-        if (buildChunkIndex_ > 1) {
+        const int chunkNumber = buildChunkIndex_++;
+        QString chunk = buildChunks_.at(chunkNumber);
+        if (buildProcessMediaPerChunk_) {
+            QHash<QUrl, QImage> chunkResources;
+            const bool resetMediaState = buildMediaFirstChunk_;
+            buildMediaFirstChunk_ = false;
+            chunk = processMath(processDiagrams(chunk, &chunkResources, resetMediaState),
+                                &chunkResources, resetMediaState);
+            for (auto it = chunkResources.constBegin(); it != chunkResources.constEnd(); ++it) {
+                buildDoc_->addResource(QTextDocument::ImageResource, it.key(), it.value());
+            }
+        }
+        if (chunkNumber > 0) {
             int pos = 0;
             while (pos < chunk.size() && chunk.at(pos).isSpace()) {
                 ++pos;
@@ -4551,7 +4583,8 @@ void DocumentTab::onPreviewPrepared(quint64 epoch, const QString& htmlIn,
     previewPrepIsLoad_ = false;
 
     QHash<QUrl, QImage> resources;
-    QString html = processMath(processDiagrams(htmlIn, &resources), &resources);
+    buildProcessMediaPerChunk_ = false;
+    buildMediaFirstChunk_ = false;
 
     if (loadPrep && loadInFlight_ && !loadHandoffDone_) {
         // 真实准备完成：交棒预览胶囊，主遮罩在此之后才淡出隐藏
@@ -4583,12 +4616,17 @@ void DocumentTab::onPreviewPrepared(quint64 epoch, const QString& htmlIn,
     }
 
     if (buildHighFidelity_) {
+        const QString html = processMath(processDiagrams(htmlIn, &resources), &resources);
         buildHighFidelity_ = false;
         startHighFidelityIncremental(html, resources, allowedImagePaths);
         return;
     }
 
-    buildChunks_ = splitHtmlTopLevel(html, kPreviewChunkChars);
+    // 非高保真增量路径：原始 HTML 分块，图表/公式在 onBuildChunk 中逐块渲染并让出事件循环，
+    // 避免超大文档（大量公式/图表）在单次 GUI 调用里同步阻塞。
+    buildProcessMediaPerChunk_ = true;
+    buildMediaFirstChunk_ = true;
+    buildChunks_ = splitHtmlTopLevel(htmlIn, kPreviewChunkChars);
     buildChunkIndex_ = 0;
 
     const QString baseDir = baseDirectory();
@@ -4763,6 +4801,8 @@ void DocumentTab::fallbackHighFidelityIncremental()
     hfFallbackAllowedPaths_.clear();
     hfFallbackResources_.clear();
     hfPendingIncremental_ = false;
+    buildProcessMediaPerChunk_ = false;
+    buildMediaFirstChunk_ = false;
     hfPendingLoadOwned_ = false;
     hfPendingManual_ = false;
     hfPendingPreserveRatio_ = false;
@@ -4808,6 +4848,8 @@ void DocumentTab::finishIncrementalBuild()
 {
     buildTimer_.stop();
     buildPausedHidden_ = false;
+    buildProcessMediaPerChunk_ = false;
+    buildMediaFirstChunk_ = false;
     const bool loadOwned = loadPreviewBuildActive_;
     if (!buildDoc_) {
         if (previewLoadingOverlay_ && previewLoadingOverlay_->isActive()) {
@@ -4935,6 +4977,8 @@ void DocumentTab::cancelIncrementalBuild()
     cancelHighFidelityRender();
     buildHighFidelity_ = false;
     buildHighFidelityKey_.clear();
+    buildProcessMediaPerChunk_ = false;
+    buildMediaFirstChunk_ = false;
     if (previewPrepCancel_) {
         previewPrepCancel_->store(true);
         previewPrepCancel_.reset();

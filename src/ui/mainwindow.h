@@ -254,8 +254,18 @@ private:
     void activateHeadingAtLine(int line);
     /** 在编辑器当前光标/选区处插入模板文本并定位光标（单次撤销块）。 */
     void insertTemplateContent(const QString& content, int cursorOffset);
-    /** 通过统一 ViewMode 切换当前标签页视图模式，失败时提示并回滚勾选。 */
+    /** 通过统一 ViewMode 切换当前标签页视图模式，失败时提示并回滚勾选；大文档合并为最后一次请求。 */
     void applyViewMode(DocumentTab::ViewMode mode);
+    /** 立即把视图模式应用到指定标签页（调用方已完成去抖/合并）。 */
+    void applyViewModeNow(DocumentTab* tab, DocumentTab::ViewMode mode);
+    /** 去抖定时器到期：应用最后一次待处理的大文档视图模式请求。 */
+    void flushPendingViewMode();
+    /** 取消尚未应用的待处理视图模式请求。 */
+    void cancelPendingViewMode();
+    /** 大文档（超过同步预览阈值）的视图模式切换需要尾随去抖合并，只处理最后一次点击。 */
+    bool isLargeDocumentForViewModeSwitch(const DocumentTab* tab) const;
+    /** 去抖等待期间立即更新工具栏切换器/菜单动作的选中反馈（不触碰文档渲染）。 */
+    void reflectPendingViewModeUi(DocumentTab::ViewMode mode);
     /** 将当前标签页真实视图模式同步到菜单分组、旧动作与工具栏切换器。 */
     void syncViewModeUi();
 
@@ -412,6 +422,9 @@ private:
     QString pendingSessionActivePath_;
     QTimer* knowledgeRefreshTimer_ = nullptr;
     QTimer* workspaceRootTimer_ = nullptr;
+    QTimer* viewModeDebounceTimer_ = nullptr;
+    QPointer<DocumentTab> pendingViewModeTab_;
+    DocumentTab::ViewMode pendingViewMode_ = DocumentTab::ViewMode::Split;
     QString pendingWorkspaceRoot_;
     bool pendingKnowledgeRefresh_ = false;
     QLabel* openQueueSummaryLabel_ = nullptr;

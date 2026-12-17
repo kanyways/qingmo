@@ -235,6 +235,7 @@ private slots:
     void templateAndSearchIntegration();
     void pluginThemesAndExportStyles();
     void viewModeIntegration();
+    void viewModeSwitchLargeDocumentCoalescing();
     void visualScreenshots();
 
 private:
@@ -1248,6 +1249,70 @@ void TestFinalIntegration::viewModeIntegration()
     QVERIFY(window.statusBar()->currentMessage().contains(QStringLiteral("即时渲染")));
     tabA->setTextFromDraft(contentA, 0);
     QCoreApplication::processEvents();
+}
+
+void TestFinalIntegration::viewModeSwitchLargeDocumentCoalescing()
+{
+    MainWindow window;
+    window.resize(1100, 720);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    QCoreApplication::processEvents();
+
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+    const QString smallPath = tempDir.filePath(QStringLiteral("coalesce-init.md"));
+    QVERIFY(writeTextFile(smallPath, QStringLiteral("# 初始化\n\n小文档内容。\n")));
+    window.openFile(smallPath);
+    DocumentTab* tab = findTabByPath(window, smallPath);
+    QVERIFY(tab != nullptr);
+    QString big;
+    big.reserve(80 * 1024);
+    for (int i = 0; i < 1600; ++i) {
+        big += QStringLiteral("## 大文档标题 %1\n\n段落 %1：用于验证大文档视图模式快速切换只处理最后一次请求。\n\n").arg(i);
+    }
+    QVERIFY(big.size() > DocumentTab::kSyncPreviewMaxChars);
+    tab->setUntitledText(big);
+    QCoreApplication::processEvents();
+    QCOMPARE(tab->viewMode(), DocumentTab::ViewMode::Split);
+
+    ViewModeSwitcher* switcher = window.findChild<ViewModeSwitcher*>(QStringLiteral("ViewModeSwitcher"));
+    QVERIFY(switcher != nullptr);
+    QToolButton* sourceBtn = switcher->button(DocumentTab::ViewMode::SourceOnly);
+    QToolButton* previewBtn = switcher->button(DocumentTab::ViewMode::PreviewOnly);
+    QToolButton* splitBtn = switcher->button(DocumentTab::ViewMode::Split);
+    QVERIFY(sourceBtn && previewBtn && splitBtn);
+
+    QSignalSpy modeSpy(tab, &DocumentTab::viewModeChanged);
+
+    // 连续快速点击：真实 DocumentTab 保持原模式，直到去抖结束只应用最后一次（预览）
+    for (int i = 0; i < 3; ++i) {
+        sourceBtn->click();
+        QCoreApplication::processEvents();
+        previewBtn->click();
+        QCoreApplication::processEvents();
+    }
+    QCOMPARE(switcher->mode(), DocumentTab::ViewMode::PreviewOnly);
+    QCOMPARE(tab->viewMode(), DocumentTab::ViewMode::Split);
+    QCOMPARE(modeSpy.count(), 0);
+
+    QTRY_COMPARE_WITH_TIMEOUT(tab->viewMode(), DocumentTab::ViewMode::PreviewOnly, 3000);
+    QVERIFY(tab->isPreviewOnly());
+    QCOMPARE(modeSpy.count(), 1);
+    QCOMPARE(switcher->mode(), DocumentTab::ViewMode::PreviewOnly);
+
+    // 快速点走又点回当前真实模式：取消待处理请求，不产生多余切换与重渲染
+    const int spyBefore = modeSpy.count();
+    sourceBtn->click();
+    QCoreApplication::processEvents();
+    previewBtn->click();
+    QCoreApplication::processEvents();
+    QCOMPARE(switcher->mode(), DocumentTab::ViewMode::PreviewOnly);
+    QCOMPARE(tab->viewMode(), DocumentTab::ViewMode::PreviewOnly);
+    QTest::qWait(400);
+    QCoreApplication::processEvents();
+    QCOMPARE(tab->viewMode(), DocumentTab::ViewMode::PreviewOnly);
+    QCOMPARE(modeSpy.count(), spyBefore);
 }
 
 void TestFinalIntegration::visualScreenshots()

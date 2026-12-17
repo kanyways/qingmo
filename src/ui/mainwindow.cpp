@@ -381,6 +381,10 @@ MainWindow::MainWindow(QWidget* parent)
         workspaceIndex_.setRoot(root);
         refreshKnowledge();
     });
+    viewModeDebounceTimer_ = new QTimer(this);
+    viewModeDebounceTimer_->setSingleShot(true);
+    viewModeDebounceTimer_->setInterval(260);
+    connect(viewModeDebounceTimer_, &QTimer::timeout, this, &MainWindow::flushPendingViewMode);
     loadPreferences();
 
     setWindowTitle(QStringLiteral("QingMo"));
@@ -2163,13 +2167,61 @@ void MainWindow::syncViewModeUi()
     }
 }
 
-void MainWindow::applyViewMode(DocumentTab::ViewMode mode)
+bool MainWindow::isLargeDocumentForViewModeSwitch(const DocumentTab* tab) const
 {
-    DocumentTab* tab = currentTab();
-    if (!tab) {
-        if (statusBar()) {
-            statusBar()->showMessage(QStringLiteral("当前没有打开的文档"), 3000);
+    if (!tab || !tab->editor() || !tab->editor()->document()) {
+        return false;
+    }
+    return tab->editor()->document()->characterCount() > DocumentTab::kSyncPreviewMaxChars;
+}
+
+void MainWindow::cancelPendingViewMode()
+{
+    if (viewModeDebounceTimer_) {
+        viewModeDebounceTimer_->stop();
+    }
+    pendingViewModeTab_ = nullptr;
+}
+
+void MainWindow::reflectPendingViewModeUi(DocumentTab::ViewMode mode)
+{
+    if (viewModeSwitcher_) {
+        viewModeSwitcher_->setMode(mode);
+    }
+    QAction* target = nullptr;
+    switch (mode) {
+    case DocumentTab::ViewMode::Split:
+        target = actViewSplit_;
+        break;
+    case DocumentTab::ViewMode::SourceOnly:
+        target = actViewSource_;
+        break;
+    case DocumentTab::ViewMode::Ir:
+        target = actViewIr_;
+        break;
+    case DocumentTab::ViewMode::PreviewOnly:
+        target = actViewPreview_;
+        break;
+    }
+    for (QAction* act : {actViewSplit_, actViewSource_, actViewIr_, actViewPreview_}) {
+        if (act) {
+            QSignalBlocker blocker(act);
+            act->setChecked(act == target);
         }
+    }
+    if (actPreviewOnly_) {
+        QSignalBlocker blocker(actPreviewOnly_);
+        actPreviewOnly_->setChecked(mode == DocumentTab::ViewMode::PreviewOnly);
+    }
+    if (actTogglePreview_) {
+        QSignalBlocker blocker(actTogglePreview_);
+        actTogglePreview_->setChecked(mode != DocumentTab::ViewMode::SourceOnly);
+    }
+}
+
+void MainWindow::applyViewModeNow(DocumentTab* tab, DocumentTab::ViewMode mode)
+{
+    if (!tab) {
         syncViewModeUi();
         return;
     }
@@ -2182,6 +2234,57 @@ void MainWindow::applyViewMode(DocumentTab::ViewMode mode)
         return;
     }
     syncViewModeUi();
+}
+
+void MainWindow::flushPendingViewMode()
+{
+    DocumentTab* tab = pendingViewModeTab_.data();
+    const DocumentTab::ViewMode mode = pendingViewMode_;
+    pendingViewModeTab_ = nullptr;
+    if (!tab || tab != currentTab()) {
+        syncViewModeUi();
+        return;
+    }
+    if (mode == tab->viewMode()) {
+        syncViewModeUi();
+        return;
+    }
+    applyViewModeNow(tab, mode);
+}
+
+void MainWindow::applyViewMode(DocumentTab::ViewMode mode)
+{
+    DocumentTab* tab = currentTab();
+    if (!tab) {
+        cancelPendingViewMode();
+        if (statusBar()) {
+            statusBar()->showMessage(QStringLiteral("当前没有打开的文档"), 3000);
+        }
+        syncViewModeUi();
+        return;
+    }
+    // 已是当前真实模式：取消待处理请求并恢复勾选，避免大文档无意义重渲染
+    if (mode == tab->viewMode()) {
+        cancelPendingViewMode();
+        syncViewModeUi();
+        return;
+    }
+    // 大文档：连续快速切换只保留最后一次，等点击稳定后再真正应用，避免每个中间模式都触发布局/预览/公式渲染；
+    // IR 模式对大文档本就不受支持（进入检查立即失败并回滚提示），无需去抖，保证错误反馈即时。
+    if (mode != DocumentTab::ViewMode::Ir && isLargeDocumentForViewModeSwitch(tab)) {
+        pendingViewModeTab_ = tab;
+        pendingViewMode_ = mode;
+        if (viewModeDebounceTimer_) {
+            viewModeDebounceTimer_->start();
+        } else {
+            applyViewModeNow(tab, mode);
+            return;
+        }
+        reflectPendingViewModeUi(mode);
+        return;
+    }
+    cancelPendingViewMode();
+    applyViewModeNow(tab, mode);
 }
 
 bool MainWindow::maybeSave(DocumentTab* tab)
@@ -2321,6 +2424,9 @@ void MainWindow::closeTab(int index)
 void MainWindow::onCurrentTabChanged(int)
 {
     DocumentTab* tab = currentTab();
+    if (pendingViewModeTab_ && pendingViewModeTab_.data() != tab) {
+        cancelPendingViewMode();
+    }
     if (tab && lastActiveTab_ && lastActiveTab_ != tab && lastActiveTab_->hasActiveIrEdit()) {
         QString error;
         if (!lastActiveTab_->commitIrBlockEdit(&error)) {
