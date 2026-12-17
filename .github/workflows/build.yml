@@ -715,6 +715,8 @@ jobs:
     # GitHub 的 Apple Silicon runner 标签；若后续标签变化，可换用 macos-14 / macos-15 的 arm64 runner
     runs-on: macos-15
     timeout-minutes: 60
+    # 账号的 macOS 并发配额为 1：与 Intel 任务并行会排队超过 15 分钟被 GitHub 取消，改为顺序执行
+    needs: macos-intel
     steps:
       - uses: actions/checkout@v4
 
