@@ -654,9 +654,34 @@ void TestDocumentTab::scrollSyncDisabledGuardAndEdges()
     QTRY_VERIFY_WITH_TIMEOUT(ps->maximum() > 0, 3000);
     QTest::qWait(60);
     QCoreApplication::processEvents();
-    const int previewAfterShow = ps->value();
+    // 恢复后预览可能原本就停在底部；先确保基线不在底部，再验证源码滚到底部会带动预览位置增大。
+    auto waitPreviewValue = [&](bool expectLower, int baseline) {
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < 3000) {
+            if (expectLower ? (ps->value() < baseline) : (ps->value() > baseline)) {
+                return true;
+            }
+            QTest::qWait(10);
+        }
+        return false;
+    };
+    int previewSyncBaseline = ps->value();
+    if (previewSyncBaseline > 0) {
+        es->setValue(0);
+        QVERIFY2(waitPreviewValue(true, previewSyncBaseline),
+                 qPrintable(QStringLiteral("preview did not move toward top: ps=%1/%2 es=%3/%4 baseline=%5 rendering=%6")
+                                .arg(ps->value()).arg(ps->maximum())
+                                .arg(es->value()).arg(es->maximum())
+                                .arg(previewSyncBaseline).arg(tab.isPreviewRendering())));
+        previewSyncBaseline = ps->value();
+    }
     es->setValue(es->maximum());
-    QTRY_VERIFY_WITH_TIMEOUT(ps->value() > previewAfterShow, 3000);
+    QVERIFY2(waitPreviewValue(false, previewSyncBaseline),
+             qPrintable(QStringLiteral("preview did not move toward bottom: ps=%1/%2 es=%3/%4 baseline=%5 rendering=%6")
+                            .arg(ps->value()).arg(ps->maximum())
+                            .arg(es->value()).arg(es->maximum())
+                            .arg(previewSyncBaseline).arg(tab.isPreviewRendering())));
 
     // 全预览模式（仅预览）不做交叉同步且不崩溃
     tab.setPreviewOnly(true);

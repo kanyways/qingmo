@@ -474,12 +474,11 @@ jobs:
               $exeAbs = (Resolve-Path $exe).Path
               $buildAbs = (Resolve-Path $buildDir).Path
               $logFile = Join-Path $buildAbs ($t + ".log")
-              $errFile = Join-Path $buildAbs ($t + ".err.log")
-              $proc = Start-Process -FilePath $exeAbs -NoNewWindow -Wait -PassThru `
-                  -RedirectStandardOutput $logFile -RedirectStandardError $errFile
-              Get-Content -Path $logFile -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
-              Get-Content -Path $errFile -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
-              $rc = $proc.ExitCode
+              & $exeAbs -o "$logFile,txt" 2>&1 | ForEach-Object { Write-Host $_ }
+              $rc = $LASTEXITCODE
+              if (Test-Path $logFile) {
+                  Get-Content -Path $logFile -Encoding UTF8 | ForEach-Object { Write-Host $_ }
+              }
               if ($rc -ne 0) { Write-Host "[ERROR] $t 失败（退出码 $rc）"; exit 1 }
               Write-Host "    [OK] $t 通过"
           }
