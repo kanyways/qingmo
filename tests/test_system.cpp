@@ -1,7 +1,10 @@
 // QingMo - 单实例转发与系统集成配置单元测试
 #include "services/singleinstance.h"
 
+#include <QCoreApplication>
 #include <QDir>
+#include <QElapsedTimer>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
@@ -10,10 +13,14 @@
 #include <QRegularExpression>
 #include <QSignalSpy>
 #include <QStringList>
+#include <QThread>
 #include <QTemporaryDir>
 #include <QUuid>
 #include <QXmlStreamReader>
 #include <QtTest>
+
+#include <atomic>
+#include <functional>
 
 #ifdef Q_OS_UNIX
 #include <sys/stat.h>
@@ -30,6 +37,40 @@ QString uniqueKey(const QString& tag)
     // 10 位随机 hex（40 bit）足以在一次测试进程内唯一，同时保持 ASCII 且长度受控。
     const QString random = QUuid::createUuid().toString(QUuid::Id128).left(10);
     return QStringLiteral("qingmo-test-%1-%2").arg(tag, random);
+}
+
+/** 在后台线程执行客户端转发，同时在主线程泵事件循环让同进程服务端读取命名管道。
+ *  Windows 的 QLocalServer 管道缓冲区为 0，客户端写阻塞需服务端事件循环同时运行。 */
+bool runWithEventPump(const std::function<bool()>& action, int timeoutMs = 5000)
+{
+    std::atomic<bool> done{false};
+    std::atomic<bool> result{false};
+    QThread* worker = QThread::create([&]() {
+        result.store(action(), std::memory_order_release);
+        done.store(true, std::memory_order_release);
+    });
+    worker->start();
+    QElapsedTimer timer;
+    timer.start();
+    while (!done.load(std::memory_order_acquire) && timer.elapsed() < timeoutMs) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        QTest::qWait(5);
+    }
+    worker->wait();
+    delete worker;
+    return done.load(std::memory_order_acquire) && result.load(std::memory_order_acquire);
+}
+
+/** 泵事件循环直到条件满足或超时。 */
+bool pumpEventsUntil(const std::function<bool()>& condition, int timeoutMs = 3000)
+{
+    QElapsedTimer timer;
+    timer.start();
+    while (!condition() && timer.elapsed() < timeoutMs) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        QTest::qWait(5);
+    }
+    return condition();
 }
 
 /** 读取源码目录中的文件；失败返回空串。 */
@@ -330,8 +371,10 @@ void TestSystem::forwardToPrimary()
     QVERIFY(server.startServer());
     QVERIFY(server.isListening());
 
-    SingleInstance client(key);
-    QVERIFY(client.notifyPrimary({fileA, fileB}));
+    QVERIFY(runWithEventPump([&]() {
+        SingleInstance client(key);
+        return client.notifyPrimary({fileA, fileB});
+    }));
     QTRY_VERIFY_WITH_TIMEOUT(spy.count() >= 1, 3000);
     QCOMPARE(spy.count(), 1);
     const QStringList received = spy.at(0).at(0).toStringList();
@@ -345,8 +388,10 @@ void TestSystem::emptyMessageActivates()
     QSignalSpy spy(&server, &SingleInstance::filesReceived);
     QVERIFY(server.startServer());
 
-    SingleInstance client(key);
-    QVERIFY(client.notifyPrimary({}));
+    QVERIFY(runWithEventPump([&]() {
+        SingleInstance client(key);
+        return client.notifyPrimary({});
+    }));
     QTRY_VERIFY_WITH_TIMEOUT(spy.count() >= 1, 3000);
     QCOMPARE(spy.count(), 1);
     QVERIFY(spy.at(0).at(0).toStringList().isEmpty());
@@ -368,9 +413,8 @@ void TestSystem::multiLineChunkedAndMalformedForwarding()
     raw.write(SingleInstance::encodeMessage(
         {QStringLiteral("/tmp/two.md"), QStringLiteral("/tmp/three.md")}));
     raw.flush();
-    while (raw.bytesToWrite() > 0) {
-        QVERIFY(raw.waitForBytesWritten(1000));
-    }
+    QVERIFY2(pumpEventsUntil([&]() { return raw.bytesToWrite() == 0; }, 3000),
+             "等待本地套接字写缓冲清空超时");
     QTRY_VERIFY_WITH_TIMEOUT(spy.count() >= 2, 3000);
     QTest::qWait(100);
     QCOMPARE(spy.count(), 2);
@@ -384,8 +428,10 @@ void TestSystem::multiLineChunkedAndMalformedForwarding()
     for (int i = 0; i < 300; ++i) {
         manyFiles.append(QStringLiteral("/tmp/qingmo-chunk-%1.md").arg(i));
     }
-    SingleInstance client(key);
-    QVERIFY(client.notifyPrimary(manyFiles));
+    QVERIFY(runWithEventPump([&]() {
+        SingleInstance client(key);
+        return client.notifyPrimary(manyFiles);
+    }));
     QTRY_VERIFY_WITH_TIMEOUT(spy.count() >= 4, 3000);
     QCOMPARE(spy.count(), 4);
     QStringList combined;
@@ -417,8 +463,10 @@ void TestSystem::staleSocketRecovery()
     QCOMPARE(::stat(QFile::encodeName(stalePath).constData(), &socketStat), 0);
     QVERIFY(S_ISSOCK(socketStat.st_mode));
 
-    SingleInstance client(key);
-    QVERIFY(client.notifyPrimary({QStringLiteral("/tmp/stale-recovered.md")}));
+    QVERIFY(runWithEventPump([&]() {
+        SingleInstance client(key);
+        return client.notifyPrimary({QStringLiteral("/tmp/stale-recovered.md")});
+    }));
     QTRY_VERIFY_WITH_TIMEOUT(spy.count() >= 1, 3000);
     QCOMPARE(spy.at(0).at(0).toStringList(),
              QStringList{QStringLiteral("/tmp/stale-recovered.md")});
@@ -455,15 +503,19 @@ void TestSystem::keyIsolationAndEnvOverride()
     QVERIFY(serverA.startServer());
     QVERIFY(serverB.startServer());
 
-    SingleInstance clientA(keyA);
-    QVERIFY(clientA.notifyPrimary({QStringLiteral("/tmp/only-a.md")}));
+    QVERIFY(runWithEventPump([&]() {
+        SingleInstance clientA(keyA);
+        return clientA.notifyPrimary({QStringLiteral("/tmp/only-a.md")});
+    }));
     QTRY_VERIFY_WITH_TIMEOUT(spyA.count() >= 1, 3000);
     QTest::qWait(100);
     QCOMPARE(spyA.count(), 1);
     QCOMPARE(spyB.count(), 0);
 
-    SingleInstance clientB(keyB);
-    QVERIFY(clientB.notifyPrimary({QStringLiteral("/tmp/only-b.md")}));
+    QVERIFY(runWithEventPump([&]() {
+        SingleInstance clientB(keyB);
+        return clientB.notifyPrimary({QStringLiteral("/tmp/only-b.md")});
+    }));
     QTRY_VERIFY_WITH_TIMEOUT(spyB.count() >= 1, 3000);
     QTest::qWait(100);
     QCOMPARE(spyB.count(), 1);
@@ -480,7 +532,10 @@ void TestSystem::keyIsolationAndEnvOverride()
     QSignalSpy envSpy(&envPrimary, &SingleInstance::filesReceived);
     QVERIFY(envPrimary.startServer());
     SingleInstance envClient;
-    QVERIFY(envClient.notifyPrimary({QStringLiteral("/tmp/env-forward.md")}));
+    QVERIFY(runWithEventPump([&]() {
+        SingleInstance client(envKey);
+        return client.notifyPrimary({QStringLiteral("/tmp/env-forward.md")});
+    }));
     QTRY_VERIFY_WITH_TIMEOUT(envSpy.count() >= 1, 3000);
     QCOMPARE(envSpy.at(0).at(0).toStringList(),
              QStringList{QStringLiteral("/tmp/env-forward.md")});
@@ -503,7 +558,6 @@ void TestSystem::oversizedMessageDropsConnection()
     const QByteArray huge(SingleInstance::kMaxMessageBytes + 4096, 'x');
     raw.write(huge);
     raw.flush();
-    raw.waitForBytesWritten(1000);
     // 服务端缓冲超过上限应主动断开，且不产生任何信号
     QTRY_VERIFY_WITH_TIMEOUT(raw.state() == QLocalSocket::UnconnectedState, 3000);
     QTest::qWait(100);
@@ -511,8 +565,10 @@ void TestSystem::oversizedMessageDropsConnection()
     raw.abort();
 
     // 断开恶意连接后服务仍可正常转发
-    SingleInstance client(key);
-    QVERIFY(client.notifyPrimary({QStringLiteral("/tmp/after-overflow.md")}));
+    QVERIFY(runWithEventPump([&]() {
+        SingleInstance client(key);
+        return client.notifyPrimary({QStringLiteral("/tmp/after-overflow.md")});
+    }));
     QTRY_VERIFY_WITH_TIMEOUT(spy.count() >= 1, 3000);
     QCOMPARE(spy.at(0).at(0).toStringList(),
              QStringList{QStringLiteral("/tmp/after-overflow.md")});
