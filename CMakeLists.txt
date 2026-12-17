@@ -228,6 +228,11 @@ if(MSVC)
 else()
     target_compile_options(litehtml PRIVATE -w)
 endif()
+# Apple Clang arm64 在 -O3 下编译 Gumbo 生成的巨型状态机（char_ref.c）耗时异常（CI 超过 25 分钟），
+# arm64 构建时对 litehtml 与高保真渲染层使用 -O1，避免优化器长时间占用；其余平台保持默认 Release 优化。
+if(APPLE AND (CMAKE_OSX_ARCHITECTURES MATCHES "arm64" OR CMAKE_SYSTEM_PROCESSOR MATCHES "arm64"))
+    target_compile_options(litehtml PRIVATE -O1)
+endif()
 
 # ---- 高保真 HTML/CSS 静态渲染层（litehtml + QPainter，纯 QtGui/QtCore）----
 add_library(qingmo_highfidelity STATIC
@@ -237,6 +242,9 @@ add_library(qingmo_highfidelity STATIC
 target_include_directories(qingmo_highfidelity PUBLIC src)
 target_link_libraries(qingmo_highfidelity PUBLIC Qt5::Gui PRIVATE litehtml)
 set_target_properties(qingmo_highfidelity PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(APPLE AND (CMAKE_OSX_ARCHITECTURES MATCHES "arm64" OR CMAKE_SYSTEM_PROCESSOR MATCHES "arm64"))
+    target_compile_options(qingmo_highfidelity PRIVATE -O1)
+endif()
 
 # ---- 核心库（无 GUI，可单测与基准）----
 add_library(qingmo_core STATIC
