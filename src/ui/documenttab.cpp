@@ -83,6 +83,87 @@ QString formatLoadSize(qint64 bytes)
     return QStringLiteral("%1 MB").arg(QString::number(bytes / (1024.0 * 1024.0), 'f', 1));
 }
 
+/** 快速判断文件是否可能落入大文档路径（避免为估算同步读取整个大文件）。 */
+bool fileLikelyLargeDocument(const QString& path, qint64 fileSize)
+{
+    if (fileSize <= 0) {
+        return false;
+    }
+    if (fileSize >= DocumentTab::kLargeFileLoadBytes) {
+        return true;
+    }
+    if (fileSize < DocumentTab::kLargeDocLoadChars) {
+        return false;
+    }
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    const QByteArray sample = file.read(64 * 1024);
+    if (sample.isEmpty()) {
+        return false;
+    }
+    qint64 sampleChars = 0;
+    if (sample.startsWith("\xFF\xFE") || sample.startsWith("\xFE\xFF")) {
+        sampleChars = sample.size() / 2;
+    } else {
+        const int start = sample.startsWith("\xEF\xBB\xBF") ? 3 : 0;
+        for (int i = start; i < sample.size(); ++i) {
+            if ((static_cast<unsigned char>(sample.at(i)) & 0xC0) != 0x80) {
+                ++sampleChars;
+            }
+        }
+    }
+    if (sampleChars <= 0) {
+        return false;
+    }
+    const qint64 estimated = fileSize <= sample.size()
+        ? sampleChars
+        : static_cast<qint64>((static_cast<double>(sampleChars) / sample.size()) * fileSize);
+    return estimated >= DocumentTab::kLargeDocLoadChars;
+}
+
+/** 可协作取消的文件读取与解码（分块读取并在块间检查取消令牌，保持与 loadTextFile 一致的错误语义）。 */
+LoadResult loadTextFileCancellable(const QString& path, const std::shared_ptr<std::atomic_bool>& token)
+{
+    LoadResult result;
+    if (token && token->load()) {
+        result.error = QStringLiteral("已取消");
+        return result;
+    }
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        result.error = QStringLiteral("无法打开文件：%1").arg(file.errorString());
+        return result;
+    }
+    QByteArray bytes;
+    const qint64 total = file.size();
+    if (total > 0 && total < std::numeric_limits<int>::max()) {
+        bytes.reserve(static_cast<int>(total));
+    }
+    while (!file.atEnd()) {
+        if (token && token->load()) {
+            result.error = QStringLiteral("已取消");
+            return result;
+        }
+        const QByteArray chunk = file.read(64 * 1024);
+        if (chunk.isEmpty() && file.error() != QFileDevice::NoError) {
+            result.error = QStringLiteral("读取失败：%1").arg(file.errorString());
+            return result;
+        }
+        bytes.append(chunk);
+    }
+    if (file.error() != QFileDevice::NoError) {
+        result.error = QStringLiteral("读取失败：%1").arg(file.errorString());
+        return result;
+    }
+    if (token && token->load()) {
+        result.error = QStringLiteral("已取消");
+        return result;
+    }
+    return decodeText(bytes);
+}
+
 /** 异步装入源文档时启用时间片分片的字符阈值（更小文档直接同步装入足够快）。 */
 constexpr int kChunkedInstallMinChars = 128 * 1024;
 /** 分片装入每片的目标字符数（按 4ms 时间片让出事件循环）。 */
@@ -331,8 +412,6 @@ constexpr qint64 kPreviewMaxImagePixels = 64000000;
 constexpr qint64 kPreviewImageCacheBudget = 64 * 1024 * 1024;
 /** 滚动同步标题锚点最多处理的编辑器块数；超过后仅按比例映射，避免超大文档整篇布局卡顿。 */
 constexpr int kScrollSyncMaxAnchorBlocks = 12000;
-/** 滚动同步标题锚点最多处理的字符数；超过后降级为比例映射，避免强制整篇布局造成长帧阻塞。 */
-constexpr int kScrollSyncMaxAnchorChars = 128 * 1024;
 
 /** 返回目录的规范路径；目录不存在时退回清理后的绝对路径。 */
 QString canonicalDirectoryPath(const QString& dirPath)
@@ -1677,6 +1756,10 @@ DocumentTab::DocumentTab(QWidget* parent)
     qRegisterMetaType<LoadStage>("LoadStage");
     qRegisterMetaType<LoadStage>("DocumentTab::LoadStage");
     qRegisterMetaType<LoadStage>("qingmo::DocumentTab::LoadStage");
+    loadPool_ = new QThreadPool(this);
+    loadPool_->setMaxThreadCount(1);
+    previewPrepPool_ = new QThreadPool(this);
+    previewPrepPool_->setMaxThreadCount(1);
     buildUi();
     editor_->setWikiLinkProvider([this]() -> QStringList {
         QStringList names;
@@ -1744,7 +1827,14 @@ DocumentTab::DocumentTab(QWidget* parent)
             QSignalBlocker blocker(editor_);
             QSignalBlocker docBlocker(editor_->document());
             while (sourceInstallOffset_ < text.size() && (inserted == 0 || budget.elapsed() < 4)) {
-                const int count = qMin(kChunkedInstallChunkChars, text.size() - sourceInstallOffset_);
+                const int remaining = text.size() - sourceInstallOffset_;
+                int count = qMin(kChunkedInstallChunkChars, remaining);
+                // 分片边界不得拆开 UTF-16 代理对（emoji 等补充平面字符），否则会破坏文本一致性
+                if (count < remaining && count > 0
+                    && text.at(sourceInstallOffset_ + count - 1).isHighSurrogate()
+                    && text.at(sourceInstallOffset_ + count).isLowSurrogate()) {
+                    ++count;
+                }
                 QTextCursor cursor(editor_->document());
                 cursor.movePosition(QTextCursor::End);
                 cursor.insertText(text.mid(sourceInstallOffset_, count));
@@ -1762,7 +1852,11 @@ DocumentTab::DocumentTab(QWidget* parent)
                 QSignalBlocker docBlocker(editor_->document());
                 editor_->document()->setUndoRedoEnabled(true);
                 editor_->document()->setModified(false);
+                QTextCursor startCursor(editor_->document());
+                startCursor.movePosition(QTextCursor::Start);
+                editor_->setTextCursor(startCursor);
             }
+            editor_->verticalScrollBar()->setValue(0);
             loadingInProgress_ = false;
             commitLoadedFileSource(true);
             completeSourcePhase(true);
@@ -1935,12 +2029,19 @@ void DocumentTab::buildUi()
 
 DocumentTab::~DocumentTab()
 {
-    // 通知仍在 worker 线程运行的任务尽快放弃；回调监听者随对象析构自动断开。
+    // 通知仍在 worker 线程运行的任务尽快放弃，丢弃未开始的排队任务；
+    // 回调监听者随对象析构自动断开（析构期间不再发 loadFinished/loadingChanged，避免向半析构调用方回调）。
     if (loadCancel_) {
         loadCancel_->store(true);
     }
     if (previewPrepCancel_) {
         previewPrepCancel_->store(true);
+    }
+    if (loadPool_) {
+        loadPool_->clear();
+    }
+    if (previewPrepPool_) {
+        previewPrepPool_->clear();
     }
 }
 
@@ -1963,13 +2064,17 @@ void DocumentTab::setTheme(const Theme& theme, bool refreshPreviewNow)
     }
     invalidateScrollSyncAnchors();
     clearPreviewLinkHover();
-    editor_->setTheme(theme_);
-    if (refreshPreviewNow) {
-        highlighter_->setTheme(theme_, true);
-        highlighterThemeDirty_ = false;
-    } else {
-        highlighter_->setTheme(theme_, false);
-        highlighterThemeDirty_ = true;
+    {
+        // 重着色/换主题仅改变格式与调色，不应当作正文编辑触发 onTextChanged（否则加载读取期间切主题会误取消加载）
+        QSignalBlocker editorBlocker(editor_);
+        editor_->setTheme(theme_);
+        if (refreshPreviewNow) {
+            highlighter_->setTheme(theme_, true);
+            highlighterThemeDirty_ = false;
+        } else {
+            highlighter_->setTheme(theme_, false);
+            highlighterThemeDirty_ = true;
+        }
     }
     QPalette pal = preview_->palette();
     pal.setColor(QPalette::Base, theme_.previewBg);
@@ -2056,6 +2161,7 @@ void DocumentTab::applyPendingThemeUpdates()
 {
     if (highlighterThemeDirty_) {
         highlighterThemeDirty_ = false;
+        QSignalBlocker editorBlocker(editor_);
         highlighter_->setTheme(theme_, true);
     }
     updateIrEditorAppearance();
@@ -2147,7 +2253,8 @@ void DocumentTab::setWorkspaceIndex(const WorkspaceIndex* index)
     const bool pointerChanged = workspaceIndex_ != index;
     workspaceIndex_ = index;
     if (!pointerChanged) {
-        // 同一索引指针：不再触发所有已开大文档重新渲染（消除打开文件时的 O(N²) 预处理）
+        // 同一索引指针：不再触发所有已开大文档重新渲染（消除打开文件时的 O(N²) 预处理）。
+        // 外部契约：索引内容重建后若需刷新嵌入预览，调用方须显式 refreshPreview（MainWindow::refreshKnowledgeIndex 已补偿）。
         return;
     }
     if (!embedPreviewEnabled_ || untitled_ || filePath_.isEmpty()) {
@@ -2765,16 +2872,11 @@ void DocumentTab::showEvent(QShowEvent* event)
 {
     QWidget::showEvent(event);
     hiddenByUser_ = false;
-    if (previewDeferredHidden_) {
-        previewDeferredHidden_ = false;
-        if (previewActive() && !untitled_ && !filePath_.isEmpty() && !loadingInProgress_
-            && editor_ && !editor_->document()->isEmpty()) {
-            refreshPreview(false);
-        }
-    }
     if (buildPausedHidden_) {
         buildPausedHidden_ = false;
         if (buildDoc_) {
+            // 隐藏期间已准备好分块：直接从当前位置继续，不重新解析/刷新预览
+            previewDeferredHidden_ = false;
             const int total = buildChunks_.size();
             const int current = buildChunkIndex_;
             const int pct = total > 0 ? qMin(99, (100 * current) / total) : 0;
@@ -2784,6 +2886,18 @@ void DocumentTab::showEvent(QShowEvent* event)
                     QStringLiteral("分块生成预览，界面保持可操作"));
             }
             buildTimer_.start();
+            return;
+        }
+    }
+    if (previewDeferredHidden_) {
+        previewDeferredHidden_ = false;
+        if (loadInFlight_ && loadSourceCommitted_) {
+            // 加载会话仍在准备预览：不重新刷新，等待 onPreviewPrepared 完成交棒
+            return;
+        }
+        if (previewActive() && !untitled_ && !filePath_.isEmpty() && !loadingInProgress_
+            && editor_ && !editor_->document()->isEmpty()) {
+            refreshPreview(false);
         }
     }
 }
@@ -2797,9 +2911,13 @@ void DocumentTab::hideEvent(QHideEvent* event)
         }
     }
     hiddenByUser_ = true;
-    if (loadInFlight_) {
-        // 加载尚未完成（读取/装入/预览准备）时隐藏标签：取消本次加载事务并丢弃过期 worker 结果
+    if (loadInFlight_ && !loadSourceCommitted_) {
+        // 读取/分片装入阶段隐藏标签：取消本次加载事务、回滚中间文档并发出完成信号
         cancelLoad();
+    } else if (loadInFlight_ && loadSourceCommitted_) {
+        // 源文档已提交、正在准备预览：不取消整个加载事务，延后到 showEvent 继续预览
+        previewDeferredHidden_ = true;
+        previewDirty_ = true;
     } else if (buildTimer_.isActive()) {
         // 已装入文档的后台标签：暂停真实分块，激活时从当前位置继续
         buildTimer_.stop();
@@ -3638,7 +3756,9 @@ void DocumentTab::updatePreviewInternal(bool manual)
 
 void DocumentTab::startIncrementalPreview(bool manual)
 {
-    const bool loadMode = loadInFlight_ && loadSessionActive_ && !loadHandoffDone_;
+    // 仅由 completeSourcePhase（或其触发的加载会话重渲染）显式开启加载归属；
+    // 读取/装入阶段对旧文档的 refreshPreview 不会被误判为加载会话交棒。
+    const bool loadMode = pendingLoadPreviewPrep_;
     cancelIncrementalBuild();
     if (!manual && !previewActive()) {
         previewDirty_ = true;
@@ -3659,7 +3779,8 @@ void DocumentTab::startIncrementalPreview(bool manual)
 
     // 非加载路径：预览区胶囊先进入不确定准备态；加载路径由主遮罩覆盖到交棒时再显示胶囊
     previewRenderingActive_ = true;
-    if (!loadMode && previewLoadingOverlay_) {
+    if (!loadOverlayActive_ && previewLoadingOverlay_) {
+        // 没有主遮罩覆盖准备阶段时（例如 64K–128K 字符文档），仍显示预览胶囊真实进度
         previewLoadingOverlay_->showIndeterminate(QStringLiteral("正在准备预览…"),
                                                   QStringLiteral("正在解析 Markdown 并生成预览内容"));
     }
@@ -3710,7 +3831,9 @@ void DocumentTab::startIncrementalPreview(bool manual)
                 }
                 onPreviewPrepared(prepEpoch, result.html, result.allowedImagePaths);
             });
+    QThreadPool* prepPool = previewPrepPool_ ? previewPrepPool_ : QThreadPool::globalInstance();
     watcher->setFuture(QtConcurrent::run(
+        prepPool,
         [renderSource, renderOptions, themeCopy, fontPt, baseDir, token]() {
             PreviewPrepResult result;
             if (token && token->load()) {
@@ -3765,11 +3888,14 @@ void DocumentTab::onPreviewPrepared(quint64 epoch, const QString& htmlIn,
         // 真实准备完成：交棒预览胶囊，主遮罩在此之后才淡出隐藏
         loadInFlight_ = false;
         loadHandoffDone_ = true;
+        pendingLoadPreviewPrep_ = false;
+        loadPreviewBuildActive_ = true;
         emitLoadStage(LoadStage::FillingPreview, QStringLiteral("正在渲染预览"));
         finishLoadOverlay(true);
         maybeEmitLoadFinished(true, QString());
-    } else if (loadSessionActive_ && !loadInFlight_) {
-        emitLoadStage(LoadStage::FillingPreview, QStringLiteral("正在渲染预览"));
+    } else if (loadPrep) {
+        // 已收尾/过期的加载准备结果：不再交棒或重复发完成信号
+        pendingLoadPreviewPrep_ = false;
     }
 
     if (buildChunks_.isEmpty()) {
@@ -3799,6 +3925,7 @@ void DocumentTab::finishIncrementalBuild()
 {
     buildTimer_.stop();
     buildPausedHidden_ = false;
+    const bool loadOwned = loadPreviewBuildActive_;
     if (!buildDoc_) {
         if (previewLoadingOverlay_ && previewLoadingOverlay_->isActive()) {
             previewLoadingOverlay_->hideNow();
@@ -3807,13 +3934,15 @@ void DocumentTab::finishIncrementalBuild()
             previewRenderingActive_ = false;
             emit previewRenderingChanged(false);
         }
-        if (loadSessionActive_) {
-            emitLoadStage(LoadStage::Ready, QStringLiteral("已就绪"));
+        if (loadOwned) {
+            loadPreviewBuildActive_ = false;
             loadSessionActive_ = false;
+            loadHandoffDone_ = true;
+            emitLoadStage(LoadStage::Ready, QStringLiteral("已就绪"));
         }
         return;
     }
-    if (loadSessionActive_) {
+    if (loadOwned) {
         emitLoadStage(LoadStage::Finalize, QStringLiteral("正在准备预览"));
     }
     const int totalChunks = buildChunks_.size();
@@ -3894,9 +4023,12 @@ void DocumentTab::finishIncrementalBuild()
             previewLoadingOverlay_->hideNow();
         }
     }
-    if (loadSessionActive_) {
-        emitLoadStage(LoadStage::Ready, QStringLiteral("已就绪"));
+    if (loadOwned) {
+        // 仅加载会话拥有本次构建时才推进加载阶段并结束会话；普通编辑/主题刷新不误发
+        loadPreviewBuildActive_ = false;
         loadSessionActive_ = false;
+        loadHandoffDone_ = true;
+        emitLoadStage(LoadStage::Ready, QStringLiteral("已就绪"));
     }
     if (pendingHeading_.active) {
         QTimer::singleShot(0, this, [this]() { applyPendingPreviewScroll(); });
@@ -3929,6 +4061,15 @@ void DocumentTab::cancelIncrementalBuild()
     if (previewRenderingActive_) {
         previewRenderingActive_ = false;
         emit previewRenderingChanged(false);
+    }
+    const bool wasLoadBuild = loadPreviewBuildActive_;
+    loadPreviewBuildActive_ = false;
+    if (wasLoadBuild) {
+        // 加载会话的预览构建被编辑/主题/模式切换打断：清理会话状态，后续普通预览不再推进加载阶段
+        pendingLoadPreviewPrep_ = false;
+        loadSessionActive_ = false;
+        loadHandoffDone_ = true;
+        emitLoadStage(LoadStage::Cancelled, QStringLiteral("已取消"));
     }
 }
 
@@ -4394,11 +4535,8 @@ bool DocumentTab::ensureScrollSyncAnchors()
     }
 
     const int editorBlocks = edoc->blockCount();
-    const int edocChars = edoc->characterCount();
-    const int pdocChars = pdoc->characterCount();
-    if (editorBlocks > kScrollSyncMaxAnchorBlocks || edocChars > kScrollSyncMaxAnchorChars
-        || pdocChars > kScrollSyncMaxAnchorChars) {
-        // 大文档直接降级为比例映射：避免 pdoc->size() 强制整篇富文本布局造成长时间主线程阻塞
+    if (editorBlocks > kScrollSyncMaxAnchorBlocks) {
+        // 仅按块数阈值降级为比例映射；避免超大文档整篇布局阻塞，同时保留中等字符数文档的标题锚点
         scrollAnchorsValid_ = false;
         editorToPreviewAnchors_.clear();
         previewToEditorAnchors_.clear();
@@ -4886,6 +5024,9 @@ void DocumentTab::beginLoadSession(const QString& fileName, qint64 byteSize, boo
     loadDetail_ = detail;
     loadTextFromMeta_ = false;
     previewDeferredHidden_ = false;
+    loadSourceCommitted_ = false;
+    pendingLoadPreviewPrep_ = false;
+    loadPreviewBuildActive_ = false;
 
     if (oldAsyncInFlight) {
         // 旧异步请求被新请求取代：发出结束信号，避免调用方悬挂（旧 epoch 结果随后被丢弃）
@@ -4916,6 +5057,8 @@ void DocumentTab::startChunkedSourceInstall()
     sourceInstallBackupValid_ = true;
     sourceInstallBackupText_ = editor_->toPlainText();
     sourceInstallBackupModified_ = editor_->document()->isModified();
+    sourceInstallBackupCursor_ = editor_->textCursor().position();
+    sourceInstallBackupScroll_ = editor_->verticalScrollBar()->value();
     loadingInProgress_ = true;
     if (highlighter_) {
         highlighter_->setActive(false, false);
@@ -4938,21 +5081,39 @@ void DocumentTab::abortChunkedSourceInstall()
     }
     sourceInstallActive_ = false;
     loadingInProgress_ = false;
+    const bool backupModified = sourceInstallBackupModified_;
     if (sourceInstallBackupValid_) {
         {
             QSignalBlocker blocker(editor_);
             QSignalBlocker docBlocker(editor_->document());
             editor_->setPlainText(sourceInstallBackupText_);
-            editor_->document()->setModified(sourceInstallBackupModified_);
+            editor_->document()->setModified(backupModified);
         }
+        QTextCursor restoredCursor(editor_->document());
+        restoredCursor.setPosition(
+            qBound(0, sourceInstallBackupCursor_, qMax(0, editor_->document()->characterCount() - 1)));
+        editor_->setTextCursor(restoredCursor);
+        editor_->verticalScrollBar()->setValue(sourceInstallBackupScroll_);
+        // 说明：setPlainText 回滚会重置文档撤销栈，无法在不保留整份旧文档快照的前提下完整恢复撤销历史。
     }
     sourceInstallBackupValid_ = false;
     sourceInstallBackupText_.clear();
-    updateLargeFilePolicy(true);
+    sourceInstallBackupCursor_ = 0;
+    sourceInstallBackupScroll_ = 0;
+    {
+        // 恢复高亮器可能触发重新着色：屏蔽信号并在之后还原修改标记，避免回滚被误判为已编辑
+        QSignalBlocker blocker(editor_);
+        QSignalBlocker docBlocker(editor_->document());
+        updateLargeFilePolicy(true);
+        if (editor_ && editor_->document()) {
+            editor_->document()->setModified(backupModified);
+        }
+    }
 }
 
 void DocumentTab::commitLoadedFileSource(bool asyncLoad)
 {
+    loadSourceCommitted_ = true;
     filePath_ = pendingLoadPath_;
     untitled_ = pendingLoadUntitled_;
     meta_ = pendingLoadData_;
@@ -4970,7 +5131,12 @@ void DocumentTab::commitLoadedFileSource(bool asyncLoad)
     if (editor_->document()->characterCount() <= kInlineEditMaxChars + 1024) {
         refreshIrModel();
     }
-    updateLargeFilePolicy(true);
+    {
+        QSignalBlocker blocker(editor_);
+        QSignalBlocker docBlocker(editor_->document());
+        updateLargeFilePolicy(true);
+        editor_->document()->setModified(false);
+    }
     if (watcher_) {
         watcher_->setFile(filePath_);
     }
@@ -5001,7 +5167,8 @@ void DocumentTab::commitLoadedFileSource(bool asyncLoad)
                     emit statsChanged(result.stats);
                     emit headingsChanged(result.headings);
                 });
-        watcher->setFuture(QtConcurrent::run([analysisText]() {
+        QThreadPool* analysisPool = loadPool_ ? loadPool_ : QThreadPool::globalInstance();
+        watcher->setFuture(QtConcurrent::run(analysisPool, [analysisText]() {
             AsyncAnalysisResult result;
             result.stats = computeStats(analysisText);
             result.headings = extractHeadings(analysisText);
@@ -5014,6 +5181,7 @@ void DocumentTab::commitLoadedFileSource(bool asyncLoad)
 
 void DocumentTab::completeSourcePhase(bool asyncLoad)
 {
+    pendingLoadPreviewPrep_ = false;
     if (!previewActive()) {
         previewDirty_ = true;
         finishLoadSessionSourceOnly(asyncLoad, false);
@@ -5026,19 +5194,51 @@ void DocumentTab::completeSourcePhase(bool asyncLoad)
         finishLoadSessionSourceOnly(asyncLoad, true);
         return;
     }
+    const int chars = editor_->document()->characterCount();
+    if (irMode_) {
+        if (chars <= kSyncPreviewMaxChars) {
+            emitLoadStage(LoadStage::PreparingPreview, QStringLiteral("正在解析 Markdown"));
+            refreshPreview(false);
+            finishLoadSessionSourceOnly(asyncLoad, false, true);
+            return;
+        }
+        // 大文档超过 IR 映射上限：与小文档失败路径一致退出 IR，再走增量预览（仍归属本次加载会话）
+        emitLoadStage(LoadStage::PreparingPreview, QStringLiteral("正在解析 Markdown"));
+        const QString message = QStringLiteral("文档超过 64K 字符（当前 %1 字符），无法建立即时渲染映射").arg(chars);
+        emit statusMessage(message + QStringLiteral("，已退出即时渲染模式"));
+        pendingLoadPreviewPrep_ = true;
+        leaveIrModeInternal();
+        if (previewPrepInFlight_) {
+            // leaveIrModeInternal 已触发新主题/普通预览刷新，本次加载会话继续等待该准备交棒
+            return;
+        }
+        pendingLoadPreviewPrep_ = false;
+        if (!autoPreviewAllowed()) {
+            refreshPreview(false);
+            finishLoadSessionSourceOnly(asyncLoad, false);
+            return;
+        }
+        if (previewActive()) {
+            pendingLoadPreviewPrep_ = true;
+            startIncrementalPreview(false);
+        } else {
+            previewDirty_ = true;
+            finishLoadSessionSourceOnly(asyncLoad, false);
+        }
+        return;
+    }
     if (!autoPreviewAllowed()) {
         refreshPreview(false);
         finishLoadSessionSourceOnly(asyncLoad, false);
         return;
     }
-    const int chars = editor_->document()->characterCount();
+    emitLoadStage(LoadStage::PreparingPreview, QStringLiteral("正在解析 Markdown"));
     if (chars <= kSyncPreviewMaxChars) {
-        emitLoadStage(LoadStage::PreparingPreview, QStringLiteral("正在解析 Markdown"));
         refreshPreview(false);
         finishLoadSessionSourceOnly(asyncLoad, false, true);
         return;
     }
-    emitLoadStage(LoadStage::PreparingPreview, QStringLiteral("正在解析 Markdown"));
+    pendingLoadPreviewPrep_ = true;
     startIncrementalPreview(false);
 }
 
@@ -5047,9 +5247,12 @@ void DocumentTab::finishLoadSessionSourceOnly(bool asyncLoad, bool deferPreview,
     Q_UNUSED(alreadyPrepared);
     loadInFlight_ = false;
     loadHandoffDone_ = true;
+    pendingLoadPreviewPrep_ = false;
+    loadPreviewBuildActive_ = false;
+    loadSourceCommitted_ = false;
+    loadSessionActive_ = false;
     emitLoadStage(LoadStage::Ready,
                   deferPreview ? QStringLiteral("源文档已就绪") : QStringLiteral("已就绪"));
-    loadSessionActive_ = false;
     if (asyncLoad) {
         maybeEmitLoadFinished(true, QString());
     }
@@ -5066,6 +5269,9 @@ void DocumentTab::failLoadSession(const QString& error)
     loadInFlight_ = false;
     loadSessionActive_ = false;
     loadHandoffDone_ = true;
+    loadSourceCommitted_ = false;
+    pendingLoadPreviewPrep_ = false;
+    loadPreviewBuildActive_ = false;
     previewDeferredHidden_ = false;
     emitLoadStage(LoadStage::Failed, error);
     maybeEmitLoadFinished(false, error);
@@ -5094,6 +5300,9 @@ void DocumentTab::cancelLoad()
     loadInFlight_ = false;
     loadSessionActive_ = false;
     loadHandoffDone_ = true;
+    loadSourceCommitted_ = false;
+    pendingLoadPreviewPrep_ = false;
+    loadPreviewBuildActive_ = false;
     previewDeferredHidden_ = false;
     if (wasInFlight || wasSession) {
         emitLoadStage(LoadStage::Cancelled, QStringLiteral("已取消"));
@@ -5110,8 +5319,14 @@ void DocumentTab::beginLoadFile(const QString& path)
         QString irErr;
         if (!commitIrBlockEdit(&irErr)) {
             emit statusMessage(irErr);
-            emitLoadStage(LoadStage::Failed, irErr);
-            emit loadFinished(false, irErr);
+            // 清理可能存在的旧加载事务/遮罩后经统一失败收尾，确保只按 maybeEmit 发一次错误信号
+            cancelLoad();
+            loadAsync_ = true;
+            loadInFlight_ = true;
+            loadSessionActive_ = true;
+            loadHandoffDone_ = false;
+            loadFinishedEmitted_ = false;
+            failLoadSession(irErr);
             return;
         }
     }
@@ -5119,7 +5334,8 @@ void DocumentTab::beginLoadFile(const QString& path)
     const qint64 fileSize = fi.exists() ? fi.size() : 0;
     const QString fileName = fi.fileName().isEmpty() ? QStringLiteral("文档") : fi.fileName();
     const QString detail = QStringLiteral("正在读取文件 · %1").arg(formatLoadSize(fileSize));
-    beginLoadSession(fileName, fileSize, true, detail, fi.exists() && fileSize >= kLargeFileLoadBytes);
+    beginLoadSession(fileName, fileSize, true, detail,
+                     fi.exists() && fileLikelyLargeDocument(path, fileSize));
 
     const quint64 epoch = loadEpoch_;
     const std::shared_ptr<std::atomic_bool> token = loadCancel_;
@@ -5152,13 +5368,9 @@ void DocumentTab::beginLoadFile(const QString& path)
             completeSourcePhase(true);
         }
     });
-    watcher->setFuture(QtConcurrent::run([path, token]() -> LoadResult {
-        if (token && token->load()) {
-            LoadResult cancelled;
-            cancelled.error = QStringLiteral("已取消");
-            return cancelled;
-        }
-        LoadResult result = loadTextFile(path);
+    QThreadPool* readPool = loadPool_ ? loadPool_ : QThreadPool::globalInstance();
+    watcher->setFuture(QtConcurrent::run(readPool, [path, token]() -> LoadResult {
+        LoadResult result = loadTextFileCancellable(path, token);
         if (token && token->load()) {
             result.ok = false;
             result.error = QStringLiteral("已取消");
@@ -5183,7 +5395,8 @@ bool DocumentTab::loadFile(const QString& path, QString* error)
     const qint64 fileSize = fi.exists() ? fi.size() : 0;
     const QString fileName = fi.fileName().isEmpty() ? QStringLiteral("文档") : fi.fileName();
     const QString detail = QStringLiteral("正在读取文件 · %1").arg(formatLoadSize(fileSize));
-    beginLoadSession(fileName, fileSize, false, detail, fi.exists() && fileSize >= kLargeFileLoadBytes);
+    beginLoadSession(fileName, fileSize, false, detail,
+                     fi.exists() && fileLikelyLargeDocument(path, fileSize));
 
     loadingInProgress_ = true;
     const LoadResult result = loadTextFile(path);

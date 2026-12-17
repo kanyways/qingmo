@@ -28,6 +28,7 @@
 class QHideEvent;
 class QShowEvent;
 class QScrollBar;
+class QThreadPool;
 class QSplitter;
 class QTextBrowser;
 class QVBoxLayout;
@@ -448,9 +449,21 @@ private:
     bool sourceInstallBackupValid_ = false;
     bool sourceInstallBackupModified_ = false;
     QString sourceInstallBackupText_;
+    int sourceInstallBackupCursor_ = 0;
+    int sourceInstallBackupScroll_ = 0;
     int sourceInstallOffset_ = 0;
     quint64 sourceInstallEpoch_ = 0;
     QTimer sourceInstallTimer_;
+    /** 源文档已提交（进入预览准备/完成阶段）；隐藏标签时据此延后而非取消加载事务。 */
+    bool loadSourceCommitted_ = false;
+    /** 显式标记：当前预览准备/重建归属于加载会话（仅 completeSourcePhase 开启，交棒/结束清除）。 */
+    bool pendingLoadPreviewPrep_ = false;
+    /** 当前增量预览构建归属本次加载会话（交棒后置位，完成/中断后清除）。 */
+    bool loadPreviewBuildActive_ = false;
+    /** 专用单线程池：限制大文件读取/异步统计并发，避免快速连续加载占满全局线程池。 */
+    QThreadPool* loadPool_ = nullptr;
+    /** 专用单线程池：限制预览解析并发，切换主题/重复刷新时取消旧令牌后串行执行。 */
+    QThreadPool* previewPrepPool_ = nullptr;
     quint64 buildEpoch_ = 0;
     bool previewPrepInFlight_ = false;
     bool previewPrepIsLoad_ = false;

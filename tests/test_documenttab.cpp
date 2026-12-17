@@ -9,6 +9,7 @@
 #include "ui/documenttab.h"
 #include "ui/imageviewer.h"
 #include "ui/irblockeditor.h"
+#include "ui/loadingoverlay.h"
 #include "ui/viewmodeswitcher.h"
 
 #include <QAbstractTextDocumentLayout>
@@ -476,6 +477,7 @@ private slots:
     void previewWikiLinkCompletion();
     void viewModeSourceOnlyContract();
     void viewModeTransitionMatrixAndIrCommit();
+    void loadFileIRCommitFailureCleansUp();
     void viewModeScrollThemeExportStability();
     void viewModeSwitcherControl();
 };
@@ -2557,6 +2559,50 @@ void TestDocumentTab::viewModeScrollThemeExportStability()
     QVERIFY(!tab.theme().dark);
     QCOMPARE(tab.viewMode(), DocumentTab::ViewMode::Split);
     QVERIFY(tab.preview()->isVisible());
+}
+
+
+void TestDocumentTab::loadFileIRCommitFailureCleansUp()
+{
+    DocumentTab tab;
+    QVERIFY(showTab(tab));
+    tab.setUntitledText(QStringLiteral("# 标题\n\n第一段落内容 ALPHA\n\n第二段落 BETA\n"));
+    QTRY_VERIFY_WITH_TIMEOUT(tab.preview()->toPlainText().contains(QStringLiteral("第一段落内容 ALPHA")), 3000);
+    QString reason;
+    QVERIFY2(tab.setViewMode(DocumentTab::ViewMode::Ir, &reason), qPrintable(reason));
+    QVERIFY2(openIrOverlay(tab, QStringLiteral("第一段落内容 ALPHA")), "应成功打开 IR 浮层");
+    replaceIrOverlayText(tab, QStringLiteral("不应覆盖外部"));
+    {
+        const QString oldText = QStringLiteral("第一段落内容 ALPHA");
+        const int pos = tab.editor()->toPlainText().indexOf(oldText);
+        QVERIFY(pos >= 0);
+        QTextCursor external(tab.editor()->document());
+        external.setPosition(pos);
+        external.setPosition(pos + oldText.size(), QTextCursor::KeepAnchor);
+        external.insertText(QStringLiteral("外部直接改写"));
+        QCoreApplication::processEvents();
+    }
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString missingPath = dir.filePath(QStringLiteral("missing-ir.md"));
+    QSignalSpy finishedSpy(&tab, &DocumentTab::loadFinished);
+    QSignalSpy stageSpy(&tab, &DocumentTab::loadStageChanged);
+    tab.beginLoadFile(missingPath);
+    QCOMPARE(finishedSpy.count(), 1);
+    QCOMPARE(finishedSpy.at(0).at(0).toBool(), false);
+    QVERIFY(!finishedSpy.at(0).at(1).toString().isEmpty());
+    QVERIFY(!tab.isLoading());
+    QVERIFY(!tab.isLoadInProgress());
+    QCOMPARE(tab.loadStage(), DocumentTab::LoadStage::Failed);
+    QVERIFY(!tab.loadingOverlay()->isVisible());
+    QVERIFY(tab.hasActiveIrEdit());
+    QVERIFY(tab.editor()->toPlainText().contains(QStringLiteral("外部直接改写")));
+    QVERIFY(!tab.editor()->toPlainText().contains(QStringLiteral("不应覆盖外部")));
+    QVERIFY(stageSpy.count() >= 1);
+    QCOMPARE(stageSpy.last().at(0).value<DocumentTab::LoadStage>(), DocumentTab::LoadStage::Failed);
+    QTest::qWait(100);
+    QCOMPARE(finishedSpy.count(), 1);
 }
 
 void TestDocumentTab::viewModeSwitcherControl()

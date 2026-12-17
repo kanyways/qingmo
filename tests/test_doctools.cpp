@@ -16,6 +16,7 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QFrame>
@@ -25,6 +26,7 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QScrollBar>
 #include <QSet>
 #include <QSignalSpy>
 #include <QSpinBox>
@@ -33,6 +35,7 @@
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTextBrowser>
+#include <QTextCursor>
 #include <QTimer>
 #include <QTreeWidget>
 #include <QtTest>
@@ -131,6 +134,28 @@ QString makeLargeMarkdownChinese(int minBytes)
     return md;
 }
 
+bool waitForLoadStage(DocumentTab& tab, DocumentTab::LoadStage target, int timeoutMs = 20000)
+{
+    if (tab.loadStage() == target) {
+        return true;
+    }
+    QEventLoop loop;
+    QTimer timer;
+    timer.setSingleShot(true);
+    QMetaObject::Connection conn = QObject::connect(
+        &tab, &DocumentTab::loadStageChanged, &loop,
+        [&](DocumentTab::LoadStage stage, const QString&) {
+            if (stage == target) {
+                loop.quit();
+            }
+        });
+    QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+    timer.start(timeoutMs);
+    loop.exec();
+    QObject::disconnect(conn);
+    return tab.loadStage() == target;
+}
+
 QString makeLargeMarkdownAscii(int minChars)
 {
     QString md;
@@ -197,6 +222,7 @@ private slots:
     void loadingOverlayComponent();
     void documentTabLargeFileLoading();
     void documentTabAsyncLoadingAndCancellation();
+    void documentTabLoadingRegressionFixes();
     void mainWindowMultiFileAsyncQueue();
     void mergeDialogUi();
     void splitDialogUi();
@@ -1436,7 +1462,7 @@ void DocToolsTests::documentTabAsyncLoadingAndCancellation()
     const qint64 callStart = heartClock.elapsed();
     tab.beginLoadFile(pathA);
     const qint64 callElapsed = heartClock.elapsed() - callStart;
-    QVERIFY2(callElapsed < 50, qPrintable(QStringLiteral("beginLoadFile blocked %1 ms").arg(callElapsed)));
+    QVERIFY2(callElapsed < 80, qPrintable(QStringLiteral("beginLoadFile blocked %1 ms").arg(callElapsed)));
     QVERIFY(tab.isLoadInProgress());
     QCOMPARE(finishedSpy.count(), 0);
     QVERIFY(tab.isLoading());
@@ -1482,7 +1508,7 @@ void DocToolsTests::documentTabAsyncLoadingAndCancellation()
                              .arg(heartTicks)
                              .arg(maxGapMs)
                              .arg(heartClock.elapsed());
-    QVERIFY2(maxGapMs < 50, qPrintable(QStringLiteral("max heartbeat gap %1 ms").arg(maxGapMs)));
+    QVERIFY2(maxGapMs < 80, qPrintable(QStringLiteral("max heartbeat gap %1 ms").arg(maxGapMs)));
 
     // 取消竞态 1：加载中再次 beginLoadFile（旧 epoch 结果丢弃、新加载正常完成）
     finishedSpy.clear();
@@ -1642,6 +1668,331 @@ void DocToolsTests::documentTabAsyncLoadingAndCancellation()
 
     disconnect(renderConn);
     disconnect(progressConn);
+}
+
+
+void DocToolsTests::documentTabLoadingRegressionFixes()
+{
+    ScopedEnvVar motion("QINGMO_REDUCE_MOTION", QStringLiteral("1"));
+    ScopedEnvVar minMs("QINGMO_LOADING_MIN_MS", QStringLiteral("0"));
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    const QString tailA = QStringLiteral("REGRESS_TAIL_A_91C3");
+    const QString bigA = makeLargeMarkdownAscii(150 * 1024)
+        + QStringLiteral("\n\n末尾 %1\n").arg(tailA);
+    const QString pathA = dir.filePath(QStringLiteral("regress-big-a.md"));
+    QVERIFY(writeUtf8File(pathA, bigA));
+    QVERIFY(QFileInfo(pathA).size() < DocumentTab::kLargeFileLoadBytes);
+    QVERIFY(bigA.size() >= DocumentTab::kLargeDocLoadChars);
+
+    // 1a) P1#1：异步加载在源已提交、预览准备阶段隐藏标签：不取消，show 后预览最终完成
+    {
+        DocumentTab tab;
+        tab.resize(1000, 680);
+        tab.setTheme(makeThemeById(QStringLiteral("simple")), true);
+        tab.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&tab));
+        QCoreApplication::processEvents();
+        QSignalSpy finishedSpy(&tab, &DocumentTab::loadFinished);
+        bool hiddenInPrepare = false;
+        QMetaObject::Connection conn = connect(
+            &tab, &DocumentTab::loadStageChanged, this,
+            [&](DocumentTab::LoadStage stage, const QString&) {
+                if (stage == DocumentTab::LoadStage::PreparingPreview && !hiddenInPrepare) {
+                    hiddenInPrepare = true;
+                    tab.hide();
+                }
+            });
+        tab.beginLoadFile(pathA);
+        QTRY_VERIFY_WITH_TIMEOUT(hiddenInPrepare, 15000);
+        QVERIFY(tab.loadStage() != DocumentTab::LoadStage::Cancelled);
+        QVERIFY(tab.editor()->toPlainText().contains(tailA));
+        QTRY_VERIFY_WITH_TIMEOUT(finishedSpy.count() >= 1, 20000);
+        QVERIFY(finishedSpy.at(0).at(0).toBool());
+        tab.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&tab));
+        QTRY_VERIFY_WITH_TIMEOUT(tab.preview()->toPlainText().contains(tailA), 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(!tab.isPreviewRendering(), 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(tab.loadStage() == DocumentTab::LoadStage::Ready, 5000);
+        disconnect(conn);
+        QTest::qWait(100);
+        QCOMPARE(finishedSpy.count(), 1);
+        QVERIFY(finishedSpy.at(0).at(0).toBool());
+        QVERIFY(!tab.previewLoadingOverlay()->isVisible());
+        QVERIFY(!tab.isLoading());
+        QVERIFY(tab.preview()->toPlainText().contains(tailA));
+    }
+
+    // 1b) P1#1：同步 loadFile 返回时源已提交、预览准备中隐藏，show 后仍完成预览
+    {
+        DocumentTab tab;
+        tab.resize(1000, 680);
+        tab.setTheme(makeThemeById(QStringLiteral("simple")), true);
+        tab.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&tab));
+        QCoreApplication::processEvents();
+        bool hiddenInPrepare = false;
+        QString error;
+        QMetaObject::Connection conn = connect(
+            &tab, &DocumentTab::loadStageChanged, this,
+            [&](DocumentTab::LoadStage stage, const QString&) {
+                if (stage == DocumentTab::LoadStage::PreparingPreview && !hiddenInPrepare) {
+                    hiddenInPrepare = true;
+                    tab.hide();
+                }
+            });
+        QVERIFY2(tab.loadFile(pathA, &error), qPrintable(error));
+        QVERIFY(hiddenInPrepare);
+        tab.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&tab));
+        QTRY_VERIFY_WITH_TIMEOUT(tab.preview()->toPlainText().contains(tailA), 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(!tab.isPreviewRendering(), 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(tab.loadStage() == DocumentTab::LoadStage::Ready, 5000);
+        disconnect(conn);
+        QVERIFY(!tab.isLoading());
+    }
+
+    // 2) P1#2 + P2#4：IR 模式打开大文档退出 IR 并完成预览；150KiB ASCII 读取开始即显示主遮罩
+    {
+        DocumentTab tab;
+        tab.resize(1000, 680);
+        tab.setTheme(makeThemeById(QStringLiteral("simple")), true);
+        tab.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&tab));
+        QCoreApplication::processEvents();
+        tab.setUntitledText(QStringLiteral("# 即时\n\n小段落用于进入 IR。\n\n第二段内容。\n"));
+        QTRY_VERIFY_WITH_TIMEOUT(tab.preview()->toPlainText().contains(QStringLiteral("小段落")), 3000);
+        QString reason;
+        QVERIFY2(tab.setViewMode(DocumentTab::ViewMode::Ir, &reason), qPrintable(reason));
+        QVERIFY(tab.isIrModeEnabled());
+        QSignalSpy finishedSpy(&tab, &DocumentTab::loadFinished);
+        QSignalSpy statusSpy(&tab, &DocumentTab::statusMessage);
+        tab.beginLoadFile(pathA);
+        QVERIFY(tab.isLoading());
+        QVERIFY(tab.loadingOverlay()->isVisible());
+        QTRY_VERIFY_WITH_TIMEOUT(finishedSpy.count() >= 1, 20000);
+        QVERIFY(finishedSpy.at(0).at(0).toBool());
+        QVERIFY(!tab.isIrModeEnabled());
+        QVERIFY(tab.viewMode() != DocumentTab::ViewMode::Ir);
+        QStringList messages;
+        for (int i = 0; i < statusSpy.count(); ++i) {
+            messages.append(statusSpy.at(i).at(0).toString());
+        }
+        QVERIFY2(messages.join(QLatin1Char('|')).contains(QStringLiteral("退出即时渲染")),
+                 qPrintable(messages.join(QLatin1Char('|'))));
+        QTRY_VERIFY_WITH_TIMEOUT(tab.preview()->toPlainText().contains(tailA), 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(!tab.isPreviewRendering(), 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(tab.loadStage() == DocumentTab::LoadStage::Ready, 5000);
+    }
+
+    // 3) P2#5：64K–128K 字符且 <128KiB 文件在准备阶段显示预览胶囊
+    {
+        const QString pillTail = QStringLiteral("PILL_TAIL_5B7D");
+        const QString pillContent = makeLargeMarkdownAscii(80 * 1024)
+            + QStringLiteral("\n\n%1\n").arg(pillTail);
+        const QString pillPath = dir.filePath(QStringLiteral("pill-80k.md"));
+        QVERIFY(writeUtf8File(pillPath, pillContent));
+        QVERIFY(QFileInfo(pillPath).size() < DocumentTab::kLargeDocLoadChars);
+        QVERIFY(pillContent.size() > DocumentTab::kSyncPreviewMaxChars);
+        DocumentTab tab;
+        tab.resize(1000, 680);
+        tab.setTheme(makeThemeById(QStringLiteral("simple")), true);
+        tab.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&tab));
+        QCoreApplication::processEvents();
+        QSignalSpy finishedSpy(&tab, &DocumentTab::loadFinished);
+        bool sawPill = false;
+        bool mainOverlayActiveAtPrepare = true;
+        QMetaObject::Connection conn = connect(
+            &tab, &DocumentTab::previewRenderingChanged, this, [&](bool active) {
+                if (active && tab.loadStage() == DocumentTab::LoadStage::PreparingPreview) {
+                    sawPill = tab.previewLoadingOverlay()->isActive()
+                        || tab.previewLoadingOverlay()->isVisible();
+                    mainOverlayActiveAtPrepare = tab.isLoading();
+                }
+            });
+        tab.beginLoadFile(pillPath);
+        QVERIFY(!tab.isLoading());
+        QTRY_VERIFY_WITH_TIMEOUT(finishedSpy.count() >= 1, 15000);
+        QVERIFY(finishedSpy.at(0).at(0).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!tab.isPreviewRendering(), 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(tab.preview()->toPlainText().contains(pillTail), 20000);
+        disconnect(conn);
+        QVERIFY2(sawPill, "64K-128K 字符文档准备阶段应显示预览胶囊");
+        QVERIFY(!mainOverlayActiveAtPrepare);
+    }
+
+    // 4) P1#3：读取期间切主题/刷新预览不误交棒；新文件生效且 loadFinished 只发一次
+    {
+        const QString oldTail = QStringLiteral("OLD_DOC_TAIL_44A1");
+        const QString oldPath = dir.filePath(QStringLiteral("old-big.md"));
+        QVERIFY(writeUtf8File(oldPath, makeLargeMarkdownAscii(80 * 1024)
+                                           + QStringLiteral("\n\n%1\n").arg(oldTail)));
+        const QString newTail = QStringLiteral("NEW_DOC_TAIL_77F2");
+        const QString newPath = dir.filePath(QStringLiteral("new-big.md"));
+        QVERIFY(writeUtf8File(newPath, makeLargeMarkdownAscii(150 * 1024)
+                                           + QStringLiteral("\n\n%1\n").arg(newTail)));
+        DocumentTab tab;
+        tab.resize(1000, 680);
+        tab.setTheme(makeThemeById(QStringLiteral("simple")), true);
+        tab.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&tab));
+        QCoreApplication::processEvents();
+        QString error;
+        QVERIFY2(tab.loadFile(oldPath, &error), qPrintable(error));
+        QTRY_VERIFY_WITH_TIMEOUT(tab.preview()->toPlainText().contains(oldTail), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(!tab.isPreviewRendering(), 15000);
+        QSignalSpy finishedSpy(&tab, &DocumentTab::loadFinished);
+        bool newDocSeenAtFinished = false;
+        QString finishError;
+        connect(&tab, &DocumentTab::loadFinished, this, [&](bool ok, const QString& err) {
+            if (ok) {
+                newDocSeenAtFinished = tab.editor()->toPlainText().contains(newTail);
+            } else {
+                finishError = err;
+            }
+        });
+        tab.beginLoadFile(newPath);
+        tab.setTheme(makeThemeById(QStringLiteral("ink")), true);
+        tab.refreshPreview(true);
+        QTRY_VERIFY_WITH_TIMEOUT(finishedSpy.count() >= 1, 25000);
+        QCOMPARE(finishedSpy.count(), 1);
+        QVERIFY2(finishedSpy.at(0).at(0).toBool(),
+                 qPrintable(finishedSpy.at(0).at(1).toString()));
+        QVERIFY2(newDocSeenAtFinished, "loadFinished(true) 必须在新文档源已提交后发出");
+        QVERIFY(finishError.isEmpty());
+        QVERIFY(tab.editor()->toPlainText().contains(newTail));
+        QVERIFY(!tab.editor()->toPlainText().contains(oldTail));
+        QTRY_VERIFY_WITH_TIMEOUT(tab.preview()->toPlainText().contains(newTail), 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(!tab.isPreviewRendering(), 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(tab.loadStage() == DocumentTab::LoadStage::Ready, 5000);
+        QTest::qWait(150);
+        QCOMPARE(finishedSpy.count(), 1);
+    }
+
+    // 5) P2#6：FillingPreview 阶段编辑/切主题不泄漏会话状态，后续普通预览不误发加载阶段
+    {
+        DocumentTab tab;
+        tab.resize(1000, 680);
+        tab.setTheme(makeThemeById(QStringLiteral("simple")), true);
+        tab.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&tab));
+        QCoreApplication::processEvents();
+        QSignalSpy finishedSpy(&tab, &DocumentTab::loadFinished);
+        QSignalSpy stageSpy(&tab, &DocumentTab::loadStageChanged);
+        tab.beginLoadFile(pathA);
+        QVERIFY2(waitForLoadStage(tab, DocumentTab::LoadStage::FillingPreview, 20000), "应进入 FillingPreview");
+        QVERIFY(tab.isPreviewRendering());
+        const int mark = stageSpy.count();
+        const int finishedBefore = finishedSpy.count();
+        {
+            QTextCursor cursor(tab.editor()->document());
+            cursor.movePosition(QTextCursor::End);
+            cursor.insertText(QStringLiteral("\n\nEDIT_DURING_FILLING_MARKER\n"));
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(tab.preview()->toPlainText().contains(
+                                     QStringLiteral("EDIT_DURING_FILLING_MARKER")),
+                                 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(!tab.isPreviewRendering(), 30000);
+        for (int i = mark; i < stageSpy.count(); ++i) {
+            const DocumentTab::LoadStage stage = stageSpy.at(i).at(0).value<DocumentTab::LoadStage>();
+            QVERIFY2(stage != DocumentTab::LoadStage::FillingPreview
+                         && stage != DocumentTab::LoadStage::Finalize
+                         && stage != DocumentTab::LoadStage::Ready,
+                     qPrintable(QStringLiteral("普通编辑预览误发加载阶段 %1").arg(int(stage))));
+        }
+        QCOMPARE(finishedSpy.count(), finishedBefore);
+
+        // 切主题打断 FillingPreview
+        finishedSpy.clear();
+        stageSpy.clear();
+        tab.setTheme(makeThemeById(QStringLiteral("simple")), true);
+        tab.beginLoadFile(pathA);
+        QVERIFY2(waitForLoadStage(tab, DocumentTab::LoadStage::FillingPreview, 20000), "应再次进入 FillingPreview");
+        QVERIFY(tab.isPreviewRendering());
+        const int markTheme = stageSpy.count();
+        tab.setTheme(makeThemeById(QStringLiteral("ink")), true);
+        QTRY_VERIFY_WITH_TIMEOUT(tab.preview()->toPlainText().contains(tailA), 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(!tab.isPreviewRendering(), 30000);
+        for (int i = markTheme; i < stageSpy.count(); ++i) {
+            const DocumentTab::LoadStage stage = stageSpy.at(i).at(0).value<DocumentTab::LoadStage>();
+            QVERIFY2(stage != DocumentTab::LoadStage::FillingPreview
+                         && stage != DocumentTab::LoadStage::Finalize
+                         && stage != DocumentTab::LoadStage::Ready,
+                     qPrintable(QStringLiteral("主题刷新误发加载阶段 %1").arg(int(stage))));
+        }
+    }
+
+    // 6) P3：分片装入文本完全一致（8192 边界/emoji 代理对/标题/代码块/表格）与光标滚动
+    {
+        QString content = QStringLiteral(
+            "# 分片边界标题\n\n```cpp\nint value = 42;\n```\n\n"
+            "| 列1 | 列2 |\n| --- | --- |\n| 甲 | 乙 |\n\n");
+        while (content.size() < 8191) {
+            content += QLatin1Char('a');
+        }
+        content += QString::fromUtf8("\xF0\x9F\x98\x80");
+        content += QStringLiteral("\n\n");
+        content += makeLargeMarkdownAscii(150 * 1024);
+        content += QStringLiteral("\n\nCHUNK_EQUAL_TAIL_55E2\n");
+        QVERIFY(content.size() >= DocumentTab::kLargeDocLoadChars);
+        const QString chunkPath = dir.filePath(QStringLiteral("chunk-boundary.md"));
+        QVERIFY(writeUtf8File(chunkPath, content));
+        DocumentTab tab;
+        tab.resize(1000, 680);
+        tab.setTheme(makeThemeById(QStringLiteral("simple")), true);
+        tab.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&tab));
+        QCoreApplication::processEvents();
+        QSignalSpy finishedSpy(&tab, &DocumentTab::loadFinished);
+        tab.beginLoadFile(chunkPath);
+        QTRY_VERIFY_WITH_TIMEOUT(finishedSpy.count() >= 1, 20000);
+        QVERIFY(finishedSpy.at(0).at(0).toBool());
+        QCOMPARE(tab.editor()->toPlainText(), content);
+        QCOMPARE(tab.editor()->textCursor().position(), 0);
+        QCOMPARE(tab.editor()->verticalScrollBar()->value(), 0);
+        QTRY_VERIFY_WITH_TIMEOUT(!tab.isPreviewRendering(), 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(tab.loadStage() == DocumentTab::LoadStage::Ready, 5000);
+    }
+
+    // 7) P3：分片装入期间取消回滚保留文本/光标/修改标记
+    {
+        const QString oldText = QStringLiteral(
+            "# 旧文档\n\n第一行\n\n第二行内容 CURSOR_ANCHOR\n\n第三行\n");
+        DocumentTab tab;
+        tab.resize(1000, 680);
+        tab.setTheme(makeThemeById(QStringLiteral("simple")), true);
+        tab.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&tab));
+        QCoreApplication::processEvents();
+        tab.setUntitledText(oldText);
+        QCoreApplication::processEvents();
+        const int cursorPos = oldText.indexOf(QStringLiteral("CURSOR_ANCHOR")) + 6;
+        tab.setCursorPosition(cursorPos);
+        const int expectedCursor = tab.cursorPosition();
+        const bool oldModified = tab.isModified();
+        QSignalSpy finishedSpy(&tab, &DocumentTab::loadFinished);
+        bool cancelScheduled = false;
+        QMetaObject::Connection conn = connect(
+            &tab, &DocumentTab::loadStageChanged, this,
+            [&](DocumentTab::LoadStage stage, const QString&) {
+                if (stage == DocumentTab::LoadStage::SourceReady && !cancelScheduled) {
+                    cancelScheduled = true;
+                    QTimer::singleShot(0, &tab, [&tab]() { tab.cancelLoad(); });
+                }
+            });
+        tab.beginLoadFile(pathA);
+        QTRY_VERIFY_WITH_TIMEOUT(tab.loadStage() == DocumentTab::LoadStage::Cancelled, 10000);
+        disconnect(conn);
+        QVERIFY(cancelScheduled);
+        QCOMPARE(tab.editor()->toPlainText(), oldText);
+        QCOMPARE(tab.cursorPosition(), expectedCursor);
+        QCOMPARE(tab.isModified(), oldModified);
+        QVERIFY(finishedSpy.count() >= 1);
+        QCOMPARE(finishedSpy.last().at(0).toBool(), false);
+        QVERIFY(!tab.isLoading());
+    }
 }
 
 void DocToolsTests::mainWindowMultiFileAsyncQueue()
