@@ -714,7 +714,7 @@ jobs:
     name: macOS Apple Silicon (arm64)
     # GitHub 的 Apple Silicon runner 标签；若后续标签变化，可换用 macos-14 / macos-15 的 arm64 runner
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -728,7 +728,7 @@ jobs:
           "$QT_PREFIX/bin/qmake" -v
 
       - name: Build (macOS arm64)
-        timeout-minutes: 35
+        timeout-minutes: 40
         run: |
           set -euo pipefail
           VERSION="$(sed -n 's/^project(QingMo VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt | head -1)"
@@ -787,8 +787,8 @@ jobs:
           ], 180)
           run_target("litehtml", ["cmake", "--build", "build", "--target", "litehtml", "--parallel"], 240)
           run_target("qingmo_highfidelity", ["cmake", "--build", "build", "--target", "qingmo_highfidelity", "--parallel"], 180)
-          run_target("QingMo", ["cmake", "--build", "build", "--target", "QingMo", "--parallel"], 300)
-          run_target("all-tests", ["cmake", "--build", "build", "--parallel"], 420)
+          run_target("QingMo", ["cmake", "--build", "build", "--target", "QingMo", "--parallel"], 720)
+          run_target("all-tests", ["cmake", "--build", "build", "--parallel"], 900)
           PY
           echo ">>> [$(date -u +%H:%M:%S)] build done"
 
