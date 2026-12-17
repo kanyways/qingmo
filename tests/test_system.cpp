@@ -643,6 +643,9 @@ void TestSystem::linuxDesktopAndMimePackaging()
     QVERIFY(!makeDeb.contains(QStringLiteral("/opt/apps")));
     QVERIFY(makeDeb.contains(QStringLiteral("update-mime-database")));
     QVERIFY(makeDeb.contains(QStringLiteral("xdg-mime default")));
+    QVERIFY(makeDeb.contains(QStringLiteral("mimeapps.list")));
+    QVERIFY(makeDeb.contains(QStringLiteral("PKEXEC_UID")));
+    QVERIFY(makeDeb.contains(QStringLiteral("[Default Applications]")));
 
     // 便携包脚本收集 Qt5Network、复制 share 资源与 install-desktop.sh
     const QString bundle = readSourceFile(QStringLiteral("packaging/bundle_linux.sh"));

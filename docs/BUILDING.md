@@ -89,7 +89,7 @@ tar -xzf qingmo-0.1.0-linux-x64.tar.gz
 ./qingmo-linux-x64/install-desktop.sh
 ```
 
-若 deb 安装后默认打开方式未切换，可执行：
+deb 安装后会刷新图标/MIME/桌面数据库，并为 `SUDO_USER` / `DOAS_USER` / `PKEXEC_UID` 对应用户写入 Markdown 默认关联（优先调用 `xdg-mime default`，不可用或失败时回退维护 `~/.config/mimeapps.list` 的 `[Default Applications]`；支持 `.md` / `.markdown` / `.mdown` / `.mkd` / `.mkdn` / `.mdwn` / `.mdtxt` / `.mdtext` / `.mdx`）。若默认打开方式仍未切换，可手动执行：
 
 ```bash
 xdg-mime default com.qingmo.editor.desktop text/markdown text/x-markdown application/x-markdown

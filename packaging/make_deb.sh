@@ -80,6 +80,8 @@ EOF
 cat > "$STAGE/DEBIAN/postinst" <<'POST_EOF'
 #!/bin/bash
 APPID=__APPID__
+MIME_TYPES="text/markdown text/x-markdown application/x-markdown"
+
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
   gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
 fi
@@ -89,9 +91,53 @@ fi
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database /usr/share/applications 2>/dev/null || true
 fi
-U="${SUDO_USER:-}"
-if [ -n "$U" ] && [ -d "/home/$U" ] && command -v xdg-mime >/dev/null 2>&1; then
-  su - "$U" -c "xdg-mime default $APPID.desktop text/markdown text/x-markdown application/x-markdown" 2>/dev/null || true
+
+# 为安装调用者设置 Markdown 默认关联；xdg-mime 不可用/失败时回退直接维护 mimeapps.list
+register_user() {
+  local user="$1"
+  [ -n "$user" ] && [ "$user" != "root" ] || return 0
+  local home
+  home="$(getent passwd "$user" 2>/dev/null | cut -d: -f6)"
+  [ -n "$home" ] && [ -d "$home" ] || return 0
+
+  if command -v xdg-mime >/dev/null 2>&1; then
+    su - "$user" -c "xdg-mime default $APPID.desktop $MIME_TYPES" >/dev/null 2>&1 || true
+  fi
+
+  local cfg="$home/.config"
+  local list="$cfg/mimeapps.list"
+  mkdir -p "$cfg" 2>/dev/null || return 0
+  [ -f "$list" ] || printf '[Default Applications]\n' > "$list"
+  local tmp
+  tmp="$(mktemp)"
+  awk -v app="$APPID.desktop" -v types="$MIME_TYPES" '
+    BEGIN { n = split(types, t, " "); for (i = 1; i <= n; i++) want[t[i]] = app; inDef = 0; header = 0; }
+    function flush() { for (i = 1; i <= n; i++) if (!(t[i] in seen)) { print t[i] "=" want[t[i]]; seen[t[i]] = 1; } }
+    /^\[/ {
+      if (inDef) { flush(); inDef = 0; }
+      print;
+      if (tolower($0) == "[default applications]") { inDef = 1; header = 1; }
+      next;
+    }
+    inDef && index($0, "=") > 1 {
+      key = substr($0, 1, index($0, "=") - 1);
+      if (key in want) { print key "=" want[key]; seen[key] = 1; next; }
+    }
+    { print; }
+    END {
+      if (inDef) { flush(); }
+      if (!header) { print "[Default Applications]"; for (i = 1; i <= n; i++) if (!(t[i] in seen)) print t[i] "=" want[t[i]]; }
+    }
+  ' "$list" > "$tmp" 2>/dev/null && cat "$tmp" > "$list"
+  rm -f "$tmp"
+  chown "$user:" "$cfg" "$list" 2>/dev/null || true
+}
+
+if [ -n "${SUDO_USER:-}" ]; then register_user "$SUDO_USER"; fi
+if [ -n "${DOAS_USER:-}" ]; then register_user "$DOAS_USER"; fi
+if [ -n "${PKEXEC_UID:-}" ]; then
+  U="$(getent passwd "$PKEXEC_UID" 2>/dev/null | cut -d: -f1)"
+  register_user "$U"
 fi
 exit 0
 POST_EOF

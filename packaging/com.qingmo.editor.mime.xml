@@ -10,6 +10,9 @@
     <glob pattern="*.mkd"/>
     <glob pattern="*.mkdn"/>
     <glob pattern="*.mdwn"/>
+    <glob pattern="*.mdtxt"/>
+    <glob pattern="*.mdtext"/>
+    <glob pattern="*.mdx"/>
   </mime-type>
   <mime-type type="text/x-markdown">
     <comment>Markdown document (legacy MIME type)</comment>
