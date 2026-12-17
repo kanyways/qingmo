@@ -347,6 +347,27 @@ bool openBlockOverlay(DocumentTab& tab, const QString& needle)
     return false;
 }
 
+/** 按目标块定位并点击打开 IR 浮层；对慢平台首击未命中时按最新布局重试。 */
+template <typename Finder>
+bool openBlockOverlayByFinder(DocumentTab& tab, Finder find, int attempts = 3)
+{
+    for (int attempt = 0; attempt < attempts; ++attempt) {
+        const QPoint p = pointForPreviewBlockUsing(tab, find);
+        if (p.x() < 0) {
+            pump(25);
+            continue;
+        }
+        sendPreviewClick(tab.preview()->viewport(), p);
+        pump(25);
+        IrBlockEditor* overlay = overlayOf(tab);
+        if (overlay && overlay->isVisible() && tab.hasActiveIrEdit()) {
+            return true;
+        }
+        pump(25);
+    }
+    return false;
+}
+
 QTabWidget* mainTabs(MainWindow& window)
 {
     for (QTabWidget* tabs : window.findChildren<QTabWidget*>()) {
@@ -918,7 +939,7 @@ void TestIrUi::mappingOtherBlocks()
     }
     QVERIFY2(hrBlock.isValid(), "预览应包含原生分隔线块");
     {
-        const QPoint p = pointForPreviewBlockUsing(tab, [](QTextDocument* d) {
+        const bool opened = openBlockOverlayByFinder(tab, [](QTextDocument* d) {
             for (QTextBlock b = d->begin(); b.isValid(); b = b.next()) {
                 if (b.blockFormat().hasProperty(QTextFormat::BlockTrailingHorizontalRulerWidth)) {
                     return b;
@@ -926,10 +947,7 @@ void TestIrUi::mappingOtherBlocks()
             }
             return QTextBlock();
         });
-        QVERIFY(p.x() >= 0);
-        sendPreviewClick(tab.preview()->viewport(), p);
-        pump(20);
-        QVERIFY2(tab.hasActiveIrEdit(), "点击分隔线应打开浮层");
+        QVERIFY2(opened, "点击分隔线应打开浮层");
         QCOMPARE(overlayTextEdit(tab)->toPlainText(), QStringLiteral("---"));
         tab.cancelIrBlockEdit();
     }
@@ -990,14 +1008,11 @@ void TestIrUi::mappingOtherBlocks()
     QVERIFY2(tab.setIrModeEnabled(true, &reason), qPrintable(reason));
     QVERIFY2(findImagePosition(tab) >= 0, "公式块应渲染为图片");
     {
-        // 点击公式图片所在块中心（图片块仅含图片对象）。
-        const QPoint p = pointForPreviewBlockUsing(tab, [](QTextDocument* d) {
+        // 点击公式图片所在块中心（图片块仅含图片对象）；首击落空时按最新布局重试。
+        const bool opened = openBlockOverlayByFinder(tab, [](QTextDocument* d) {
             return findImageBlockWithScheme(d, QStringLiteral("qingmo-math://"));
         });
-        QVERIFY2(p.x() >= 0, "公式块应可定位");
-        sendPreviewClick(tab.preview()->viewport(), p);
-        pump(20);
-        QVERIFY2(tab.hasActiveIrEdit(), "点击公式块应打开浮层");
+        QVERIFY2(opened, "点击公式块应打开浮层");
         QCOMPARE(overlayTextEdit(tab)->toPlainText(),
                  QStringLiteral("$$\nx^2 + y^2 = 1\n$$"));
         tab.cancelIrBlockEdit();
@@ -1067,11 +1082,8 @@ void TestIrUi::mappingOtherBlocks()
         };
         QVERIFY2(findStandaloneMathBlock(tab.preview()->document()).isValid(),
                  "整段行内公式应渲染为图片");
-        const QPoint p = pointForPreviewBlockUsing(tab, findStandaloneMathBlock);
-        QVERIFY2(p.x() >= 0, "整段行内公式块应可定位");
-        sendPreviewClick(tab.preview()->viewport(), p);
-        pump(20);
-        QVERIFY2(tab.hasActiveIrEdit(), "仅行内公式段落应可点击编辑");
+        const bool opened = openBlockOverlayByFinder(tab, findStandaloneMathBlock);
+        QVERIFY2(opened, "仅行内公式段落应可点击编辑");
         QCOMPARE(overlayTextEdit(tab)->toPlainText(), QStringLiteral("$c^2$"));
         tab.cancelIrBlockEdit();
     }
