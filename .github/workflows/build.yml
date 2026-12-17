@@ -382,7 +382,19 @@ jobs:
             mingw-w64-x86_64-cmake
             mingw-w64-x86_64-ninja
             mingw-w64-x86_64-qt5-base
-            mingw-w64-x86_64-qt5-tools
+
+      # MSYS2 当前仓库已移除 qt5-tools 包（pacman target not found），但 repo.msys2.org 仍保留
+      # mingw-w64-x86_64-qt5-tools-5.15.19-2 归档；提取其中的静态链接 windeployqt-qt5.exe。
+      - name: Install windeployqt (qt5-tools archive)
+        shell: msys2 {0}
+        run: |
+          if ! command -v zstd >/dev/null 2>&1; then
+            pacman -S --noconfirm --needed zstd
+          fi
+          curl -fsSL --retry 3 -o /tmp/qt5-tools.pkg.tar.zst \
+            https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-qt5-tools-5.15.19-2-any.pkg.tar.zst
+          tar --zstd -xf /tmp/qt5-tools.pkg.tar.zst -C / mingw64/bin/windeployqt-qt5.exe
+          ls -l /mingw64/bin/windeployqt-qt5.exe
 
       # setup-msys2@v2 默认把 MSYS2 安装到临时目录（D:\a\_temp\msys64），
       # 不再是 C:\msys64；通过 action 输出 msys2-location 取得真实安装路径。

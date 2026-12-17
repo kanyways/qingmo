@@ -107,7 +107,7 @@ xdg-mime default com.qingmo.editor.desktop text/markdown text/x-markdown applica
 安装 [MSYS2](https://www.msys2.org/) 后，在 **MSYS2 MinGW64** 终端安装依赖：
 
 ```bash
-pacman -S --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-qt5-base mingw-w64-x86_64-qt5-tools
+pacman -S --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-qt5-base
 ```
 
 构建与测试：
@@ -126,6 +126,8 @@ mkdir -p dist/QingMo
 cp build/QingMo.exe dist/QingMo/
 windeployqt --release --no-translations dist/QingMo/QingMo.exe
 ```
+
+> 说明：MSYS2 当前软件源可能已不包含 `qt5-tools` 包；若缺少 `windeployqt`，可从 `repo.msys2.org` 的 `mingw-w64-x86_64-qt5-tools-5.15.19-2` 归档提取 `windeployqt-qt5.exe`（CI 的 Windows job 会自动完成），或手动复制所需的 Qt DLL 与 `platforms/`、`styles/`、`imageformats/`、`sqldrivers/` 插件。
 
 部署后确认 `dist/QingMo/sqldrivers/qsqlite.dll`（Qt SQLite 驱动）存在，并按需复制 `examples/`、示例插件 `examples/plugins/student-kit`（至 `qingmo-plugins/`）与许可文档。文件关联可通过 `packaging/windows/register-file-association.ps1` 为当前用户注册（HKCU，无需管理员权限，自动探测同目录 `QingMo.exe`）：
 
