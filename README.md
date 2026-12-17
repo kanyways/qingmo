@@ -105,7 +105,7 @@ ctest --test-dir build --output-on-failure
 
 - 使用系统 Qt 5.15 开发包时，可省略 `-DCMAKE_PREFIX_PATH`，直接执行 `cmake -S . -B build`。
 - 无显示环境（如 CI）运行测试可加 `QT_QPA_PLATFORM=offscreen`。
-- 测试包含 29 个 ctest 目标与 `qingmo-bench` 微基准。
+- 测试包含 30 个 ctest 目标与 `qingmo-bench` 微基准。
 - Windows（MSYS2 MinGW64）、macOS（Intel / Apple Silicon）、FreeBSD 的依赖安装、手动构建与打包流程，以及 GitHub Actions 矩阵见 [docs/BUILDING.md](docs/BUILDING.md)。
 
 ## 主题与外观

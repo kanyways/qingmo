@@ -11,6 +11,8 @@
 | md4c | 0.5.x，Martin Mitáš | MIT | `third_party/md4c/LICENSE.md` | Markdown 解析 | 未修改 |
 | MicroTeX | NanoMichael/MicroTeX | MIT | `third_party/microtex/LICENSE` | LaTeX 数学公式排版（`\frac`、根号、矩阵、上下标等） | 本地最小补丁，见 `third_party/microtex/PATCHES.txt`（支持 Qt 资源路径、移除 `std::filesystem`、断行修复） |
 | tinyxml2 | leethomason/tinyxml2（随 MicroTeX 引入） | zlib | `third_party/microtex/third_party/tinyxml2/LICENSE.txt` | MicroTeX 解析公式/字体 XML | 未修改 |
+| litehtml | v0.10（tag `v0.10`，commit `9bc84b8b8d15a4e50f18b327aa30955048b441c2`，https://github.com/litehtml/litehtml ） | BSD-3-Clause | `third_party/litehtml/`（许可见 `third_party/litehtml/LICENSE`） | 高保真 HTML/CSS 布局与样式解析（离线预览渲染层 `src/rendering/highfidelityhtmlrenderer.*`，无 JS/网络） | 本地最小补丁：支持 `box-shadow` 与 `letter-spacing`（见 `third_party/litehtml/PATCHES.txt`）；裁掉 containers/doc/cmake 等示例与非构建文件 |
+| gumbo-parser | 随 litehtml v0.10 内置（Apache-2.0，见 `third_party/litehtml/src/gumbo/LICENSE`） | Apache-2.0 | `third_party/litehtml/src/gumbo/` | litehtml 的 HTML5 解析依赖（纯 C99，无外部依赖） | 未修改（仅移除 char_ref.rl/tag.in/visualc 等非构建文件） |
 
 ### MicroTeX 字体资源许可
 

@@ -1,0 +1,21 @@
+QingMo 对 litehtml v0.10（BSD-3-Clause，https://github.com/litehtml/litehtml）
+的本地最小修改记录（来源 tag v0.10，commit 9bc84b8b8d15a4e50f18b327aa30955048b441c2）：
+
+1. box-shadow 支持（CSS 属性解析 -> 计算 -> 绘制回调）
+   - include/litehtml/string_id.h：新增 `_box_shadow_`。
+   - include/litehtml/borders.h：新增 `css_box_shadow` / `box_shadow` 结构。
+   - include/litehtml/style.h、src/style.cpp：新增 `parse_box_shadow` 解析
+     `none | inset? <offset-x> <offset-y> [<blur-radius>] [<spread-radius>] [<color>]`（取第一层阴影）。
+   - include/litehtml/css_properties.h、src/css_properties.cpp：计算像素长度与 currentColor。
+   - include/litehtml/document_container.h：新增可选回调 `draw_box_shadow`（默认空实现）。
+   - src/html_tag.cpp：绘制块级背景前调用 `draw_box_shadow`（外阴影生效；inset 暂不绘制）。
+
+2. letter-spacing 支持（布局宽度与文本绘制）
+   - include/litehtml/string_id.h：新增 `_letter_spacing_`。
+   - include/litehtml/font_description.h：新增 `letter_spacing` 字段并纳入字体缓存 hash。
+   - include/litehtml/css_properties.h、src/css_properties.cpp：解析继承属性并换算为像素写入字体描述。
+   - src/style.cpp：解析 `normal | <length>`，换算 px/%/em 在 Qt 容器 text_width/draw_text 中生效。
+
+其余源码保持上游原样；裁掉 containers/、doc/、cmake/、.github/ 等非构建文件。
+gumbo-parser 位于 src/gumbo/，保持上游原样（仅删除 .rl/.in/visualc 非必要文件），
+许可见 src/gumbo/LICENSE（Apache License 2.0）。

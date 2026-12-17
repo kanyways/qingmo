@@ -8,13 +8,13 @@
 - Qt 5.15 组件：Core / Gui / Widgets / PrintSupport / Concurrent / Sql / Network；构建测试时另需 Test
 - SQLite 驱动：Qt `QSQLITE` 驱动（本地历史版本、数据库视图等使用）
 - Linux 额外依赖：OpenGL 开发头文件（`libgl1-mesa-dev`，或 `libgl-dev` + `libdrm-dev`），供 Qt 查找 `GL/gl.h`
-- 第三方库：md4c 0.5.2 与 MicroTeX（均为 MIT）已随仓库 `third_party/` 内置，无需额外安装
+- 第三方库：md4c 0.5.2 与 MicroTeX（均为 MIT）、litehtml v0.10（BSD-3-Clause）与内置 gumbo-parser（Apache-2.0）均已随仓库 `third_party/` 内置，无需额外安装（许可声明见 `THIRD_PARTY_NOTICES.md`）
 
 CMake 选项：
 
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `QINGMO_BUILD_TESTS` | `ON` | 构建 29 个 QtTest 测试目标 |
+| `QINGMO_BUILD_TESTS` | `ON` | 构建 30 个 QtTest 测试目标 |
 | `QINGMO_BUILD_BENCH` | `ON` | 构建 `qingmo-bench` 微基准 |
 
 ## 通用构建步骤
@@ -50,7 +50,7 @@ QT_QPA_PLATFORM=offscreen ctest --test-dir build --output-on-failure
 
 - 全量测试：`ctest --test-dir build --output-on-failure`
 - 无显示环境：`QT_QPA_PLATFORM=offscreen ctest --test-dir build --output-on-failure`
-- 当前共有 29 个 ctest 目标。
+- 当前共有 30 个 ctest 目标。
 - `sync` 目标包含 1 个按条件启用的亮暗截图用例 `dialogScreenshotsLightDark`：未设置 `QINGMO_SYNC_SHOT_DIR` 时按条件跳过，设置后执行。
 - 微基准：`./build/qingmo-bench`（源码位于 `tests/bench_markdown.cpp`）。
 

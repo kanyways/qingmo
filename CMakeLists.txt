@@ -137,6 +137,107 @@ else()
     target_compile_options(microtex PRIVATE -w)
 endif()
 
+
+# ---- litehtml + gumbo（BSD-3-Clause + Apache-2.0，vendored；高保真 HTML/CSS 排版）----
+set(QINGMO_LITEHTML_SOURCES
+    third_party/litehtml/src/background.cpp
+    third_party/litehtml/src/codepoint.cpp
+    third_party/litehtml/src/css_borders.cpp
+    third_party/litehtml/src/css_length.cpp
+    third_party/litehtml/src/css_parser.cpp
+    third_party/litehtml/src/css_properties.cpp
+    third_party/litehtml/src/css_selector.cpp
+    third_party/litehtml/src/css_tokenizer.cpp
+    third_party/litehtml/src/document.cpp
+    third_party/litehtml/src/document_container.cpp
+    third_party/litehtml/src/el_anchor.cpp
+    third_party/litehtml/src/el_base.cpp
+    third_party/litehtml/src/el_before_after.cpp
+    third_party/litehtml/src/el_body.cpp
+    third_party/litehtml/src/el_break.cpp
+    third_party/litehtml/src/el_cdata.cpp
+    third_party/litehtml/src/el_comment.cpp
+    third_party/litehtml/src/el_div.cpp
+    third_party/litehtml/src/element.cpp
+    third_party/litehtml/src/el_font.cpp
+    third_party/litehtml/src/el_image.cpp
+    third_party/litehtml/src/el_link.cpp
+    third_party/litehtml/src/el_para.cpp
+    third_party/litehtml/src/el_script.cpp
+    third_party/litehtml/src/el_space.cpp
+    third_party/litehtml/src/el_style.cpp
+    third_party/litehtml/src/el_table.cpp
+    third_party/litehtml/src/el_td.cpp
+    third_party/litehtml/src/el_text.cpp
+    third_party/litehtml/src/el_title.cpp
+    third_party/litehtml/src/el_tr.cpp
+    third_party/litehtml/src/encodings.cpp
+    third_party/litehtml/src/flex_item.cpp
+    third_party/litehtml/src/flex_line.cpp
+    third_party/litehtml/src/formatting_context.cpp
+    third_party/litehtml/src/gradient.cpp
+    third_party/litehtml/src/html.cpp
+    third_party/litehtml/src/html_microsyntaxes.cpp
+    third_party/litehtml/src/html_tag.cpp
+    third_party/litehtml/src/iterators.cpp
+    third_party/litehtml/src/line_box.cpp
+    third_party/litehtml/src/media_query.cpp
+    third_party/litehtml/src/num_cvt.cpp
+    third_party/litehtml/src/render_block.cpp
+    third_party/litehtml/src/render_block_context.cpp
+    third_party/litehtml/src/render_flex.cpp
+    third_party/litehtml/src/render_image.cpp
+    third_party/litehtml/src/render_inline_context.cpp
+    third_party/litehtml/src/render_item.cpp
+    third_party/litehtml/src/render_table.cpp
+    third_party/litehtml/src/string_id.cpp
+    third_party/litehtml/src/strtod.cpp
+    third_party/litehtml/src/style.cpp
+    third_party/litehtml/src/stylesheet.cpp
+    third_party/litehtml/src/table.cpp
+    third_party/litehtml/src/url.cpp
+    third_party/litehtml/src/url_path.cpp
+    third_party/litehtml/src/utf8_strings.cpp
+    third_party/litehtml/src/web_color.cpp
+    third_party/litehtml/src/gumbo/attribute.c
+    third_party/litehtml/src/gumbo/char_ref.c
+    third_party/litehtml/src/gumbo/error.c
+    third_party/litehtml/src/gumbo/parser.c
+    third_party/litehtml/src/gumbo/string_buffer.c
+    third_party/litehtml/src/gumbo/string_piece.c
+    third_party/litehtml/src/gumbo/tag.c
+    third_party/litehtml/src/gumbo/tokenizer.c
+    third_party/litehtml/src/gumbo/utf8.c
+    third_party/litehtml/src/gumbo/util.c
+    third_party/litehtml/src/gumbo/vector.c
+)
+add_library(litehtml STATIC ${QINGMO_LITEHTML_SOURCES})
+target_include_directories(litehtml PUBLIC
+    third_party/litehtml/include
+    third_party/litehtml/src
+    third_party/litehtml/src/gumbo/include
+)
+target_include_directories(litehtml PRIVATE
+    third_party/litehtml/include/litehtml
+    third_party/litehtml/src/gumbo/include/gumbo
+)
+set_target_properties(litehtml PROPERTIES POSITION_INDEPENDENT_CODE ON C_STANDARD 99 CXX_STANDARD 17)
+if(MSVC)
+    target_compile_options(litehtml PRIVATE /w)
+    target_compile_definitions(litehtml PRIVATE _USE_MATH_DEFINES)
+else()
+    target_compile_options(litehtml PRIVATE -w)
+endif()
+
+# ---- 高保真 HTML/CSS 静态渲染层（litehtml + QPainter，纯 QtGui/QtCore）----
+add_library(qingmo_highfidelity STATIC
+    src/rendering/highfidelityhtmlrenderer.h
+    src/rendering/highfidelityhtmlrenderer.cpp
+)
+target_include_directories(qingmo_highfidelity PUBLIC src)
+target_link_libraries(qingmo_highfidelity PUBLIC Qt5::Gui PRIVATE litehtml)
+set_target_properties(qingmo_highfidelity PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 # ---- 核心库（无 GUI，可单测与基准）----
 add_library(qingmo_core STATIC
     src/core/textfile.h
@@ -361,6 +462,17 @@ install(TARGETS QingMo
 if(QINGMO_BUILD_TESTS)
     enable_testing()
     find_package(Qt5 5.15 REQUIRED COMPONENTS Test)
+
+    add_executable(test_highfidelityrenderer tests/test_highfidelityrenderer.cpp)
+    target_include_directories(test_highfidelityrenderer PRIVATE src)
+    target_compile_definitions(test_highfidelityrenderer PRIVATE
+        QINGMO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(test_highfidelityrenderer PRIVATE qingmo_highfidelity Qt5::Gui Qt5::Test)
+    add_test(NAME highfidelityrenderer COMMAND test_highfidelityrenderer)
+    set_tests_properties(highfidelityrenderer PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/.test-config-highfidelity"
+        TIMEOUT 120)
+
     add_executable(test_core tests/test_core.cpp)
     target_include_directories(test_core PRIVATE src)
     target_link_libraries(test_core PRIVATE qingmo_core Qt5::Test)
