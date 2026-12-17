@@ -876,6 +876,7 @@ void DocToolsTests::loadingOverlayComponent()
         reducedOverlay.hideAnimated(100);
         QVERIFY(!reducedOverlay.isActive());
         QVERIFY(!reducedOverlay.isVisible());
+        QVERIFY(!reducedOverlay.isAnimationRunning());
     }
 
     // 恢复后正常启动动画定时器
@@ -893,6 +894,209 @@ void DocToolsTests::loadingOverlayComponent()
         animated.hideNow();
         QVERIFY(!animated.isAnimationRunning());
         QVERIFY(!animated.isVisible());
+    }
+
+    // 新视觉/API：主卡（文件名、队列、真实阶段、无障碍文案与平滑进度）
+    {
+        ScopedEnvVar motion("QINGMO_REDUCE_MOTION", QString());
+        QWidget host;
+        host.resize(1000, 680);
+        host.setAttribute(Qt::WA_StyledBackground, true);
+        const Theme lightTheme = makeThemeById(QStringLiteral("simple"));
+        host.setStyleSheet(QStringLiteral("background-color: %1;").arg(lightTheme.windowBg.name()));
+        host.show();
+        QTest::qWaitForWindowExposed(&host);
+
+        LoadingOverlay card(&host);
+        card.setTheme(lightTheme);
+        QCOMPARE(card.presentation(), LoadingOverlay::Presentation::FullCard);
+        card.setFileInfo(QStringLiteral("2026年度产品设计与技术规划长文档名称.markdown"));
+        QCOMPARE(card.fileName(), QStringLiteral("2026年度产品设计与技术规划长文档名称.markdown"));
+        QCOMPARE(card.fileExtension(), QStringLiteral("MARKDOWN"));
+        card.setQueueInfo(2, 5);
+        QCOMPARE(card.queueCurrent(), 2);
+        QCOMPARE(card.queueTotal(), 5);
+        card.setStage(1, 4, QStringLiteral("正在读取文件 · 1.2 MB"));
+        QCOMPARE(card.stageIndex(), 1);
+        QCOMPARE(card.stageTotal(), 4);
+        QCOMPARE(card.stageDetail(), QStringLiteral("正在读取文件 · 1.2 MB"));
+        card.showProgress(QStringLiteral("正在打开文档"), 42);
+        QCoreApplication::processEvents();
+        QVERIFY(card.isVisible());
+        QVERIFY(card.isProgressMode());
+        QCOMPARE(card.progress(), 42);
+        QVERIFY(card.isAnimationRunning());
+        QVERIFY(card.accessibleName().contains(QStringLiteral("正在打开文档")));
+        QVERIFY(card.accessibleName().contains(QStringLiteral("长文档名称.markdown")));
+        QVERIFY(card.accessibleName().contains(QStringLiteral("第 2 / 5 个文件")));
+        QVERIFY(card.accessibleDescription().contains(QStringLiteral("正在读取文件")));
+        QVERIFY(card.accessibleDescription().contains(QStringLiteral("42%")));
+        QVERIFY(card.toolTip().contains(QStringLiteral("第 2 / 5 个文件")));
+        QTRY_VERIFY_WITH_TIMEOUT(qAbs(card.displayedPercent() - 42.0) < 0.5, 1500);
+        saveShot(host, QStringLiteral("loading_card_light.png"));
+
+        const Theme darkTheme = makeThemeById(QStringLiteral("ink"));
+        host.setStyleSheet(QStringLiteral("background-color: %1;").arg(darkTheme.windowBg.name()));
+        card.setTheme(darkTheme);
+        QCoreApplication::processEvents();
+        QVERIFY(card.theme().dark);
+        saveShot(host, QStringLiteral("loading_card_dark.png"));
+
+        // 不确定态（多文件/长文件名/阶段）暗色
+        card.setQueueInfo(3, 5);
+        card.setStage(2, 4, QStringLiteral("正在解析 Markdown"));
+        card.showIndeterminate(QStringLiteral("正在解析 Markdown"),
+                               QStringLiteral("正在准备编辑与预览"));
+        QCoreApplication::processEvents();
+        QVERIFY(!card.isProgressMode());
+        QVERIFY(card.isAnimationRunning());
+        QTest::qWait(260);
+        saveShot(host, QStringLiteral("loading_indeterminate_dark.png"));
+
+        // 完成态：对勾描边 + 停留 + 淡出；帧定时器在完成态停止
+        card.setTheme(lightTheme);
+        host.setStyleSheet(QStringLiteral("background-color: %1;").arg(lightTheme.windowBg.name()));
+        card.setFileInfo(QStringLiteral("report.md"));
+        card.setQueueInfo(1, 1);
+        card.setStage(3, 4, QStringLiteral("准备就绪"));
+        card.showCompleted();
+        QCOMPARE(card.title(), QStringLiteral("已就绪"));
+        QVERIFY(card.isCompleted());
+        QCOMPARE(card.progress(), 100);
+        QVERIFY(!card.isAnimationRunning());
+        QTest::qWait(260);
+        QVERIFY(card.isActive());
+        saveShot(host, QStringLiteral("loading_completed_light.png"));
+        QTRY_VERIFY_WITH_TIMEOUT(!card.isVisible(), 2500);
+        QVERIFY(!card.isActive());
+        QVERIFY(!card.isAnimationRunning());
+
+        // 窄窗 320 / 240 + 长文件名中间省略保留扩展名
+        QWidget narrow;
+        narrow.resize(320, 360);
+        narrow.setAttribute(Qt::WA_StyledBackground, true);
+        narrow.setStyleSheet(QStringLiteral("background-color: %1;").arg(lightTheme.windowBg.name()));
+        narrow.show();
+        QTest::qWaitForWindowExposed(&narrow);
+        LoadingOverlay narrowOverlay(&narrow);
+        narrowOverlay.setTheme(lightTheme);
+        narrowOverlay.setFileInfo(QStringLiteral("very-long-file-name-example-final.markdown"));
+        narrowOverlay.setQueueInfo(2, 5);
+        narrowOverlay.setStage(1, 4, QStringLiteral("正在读取文件 · 1.2 MB"));
+        narrowOverlay.showProgress(QStringLiteral("正在打开文档"), 58);
+        QTest::qWait(230);
+        saveShot(narrow, QStringLiteral("loading_narrow_320.png"));
+        narrowOverlay.hideNow();
+
+        QWidget narrow2;
+        narrow2.resize(240, 360);
+        narrow2.setAttribute(Qt::WA_StyledBackground, true);
+        const Theme darkTheme2 = makeThemeById(QStringLiteral("ink"));
+        narrow2.setStyleSheet(QStringLiteral("background-color: %1;").arg(darkTheme2.windowBg.name()));
+        narrow2.show();
+        QTest::qWaitForWindowExposed(&narrow2);
+        LoadingOverlay narrowOverlay2(&narrow2);
+        narrowOverlay2.setTheme(darkTheme2);
+        narrowOverlay2.setFileInfo(QStringLiteral("notes.md"));
+        narrowOverlay2.setQueueInfo(1, 3);
+        narrowOverlay2.setStage(2, 4, QStringLiteral("正在解析 Markdown"));
+        narrowOverlay2.showProgress(QStringLiteral("正在打开文档"), 35);
+        QTest::qWait(230);
+        saveShot(narrow2, QStringLiteral("loading_narrow_240_dark.png"));
+        narrowOverlay2.hideNow();
+    }
+
+    // 预览胶囊：非阻塞、无焦点、鼠标穿透、无障碍文案、完成自动淡出
+    {
+        ScopedEnvVar motion("QINGMO_REDUCE_MOTION", QString());
+        QWidget host;
+        host.resize(1000, 360);
+        host.setAttribute(Qt::WA_StyledBackground, true);
+        const Theme lightTheme = makeThemeById(QStringLiteral("simple"));
+        host.setStyleSheet(QStringLiteral("background-color: %1;").arg(lightTheme.windowBg.name()));
+        host.show();
+        QTest::qWaitForWindowExposed(&host);
+        LoadingOverlay pill(&host);
+        pill.setTheme(lightTheme);
+        pill.setPresentation(LoadingOverlay::Presentation::PreviewPill);
+        QCOMPARE(pill.presentation(), LoadingOverlay::Presentation::PreviewPill);
+        QVERIFY(pill.testAttribute(Qt::WA_TransparentForMouseEvents));
+        QCOMPARE(pill.focusPolicy(), Qt::NoFocus);
+        pill.showProgress(QStringLiteral("正在渲染预览 5/12"), 42);
+        QCoreApplication::processEvents();
+        QVERIFY(pill.isVisible());
+        QVERIFY(pill.isProgressMode());
+        QVERIFY(pill.isAnimationRunning());
+        QVERIFY(pill.accessibleName().contains(QStringLiteral("预览正在渲染 42%")));
+        QTRY_VERIFY_WITH_TIMEOUT(qAbs(pill.displayedPercent() - 42.0) < 0.5, 1500);
+        saveShot(host, QStringLiteral("loading_pill_light.png"));
+
+        const Theme darkTheme = makeThemeById(QStringLiteral("ink"));
+        host.setStyleSheet(QStringLiteral("background-color: %1;").arg(darkTheme.windowBg.name()));
+        pill.setTheme(darkTheme);
+        QCoreApplication::processEvents();
+        saveShot(host, QStringLiteral("loading_pill_dark.png"));
+
+        pill.showIndeterminate(QStringLiteral("正在准备预览…"));
+        QCoreApplication::processEvents();
+        QVERIFY(!pill.isProgressMode());
+        QTest::qWait(200);
+        saveShot(host, QStringLiteral("loading_pill_indeterminate_dark.png"));
+
+        pill.showCompleted();
+        QCOMPARE(pill.title(), QStringLiteral("预览已就绪"));
+        QVERIFY(pill.isCompleted());
+        QCOMPARE(pill.progress(), 100);
+        QVERIFY(!pill.isAnimationRunning());
+        QTRY_VERIFY_WITH_TIMEOUT(!pill.isVisible(), 2500);
+        QVERIFY(!pill.isActive());
+
+        QWidget compactHost;
+        compactHost.resize(240, 260);
+        compactHost.setAttribute(Qt::WA_StyledBackground, true);
+        compactHost.setStyleSheet(QStringLiteral("background-color: %1;").arg(lightTheme.windowBg.name()));
+        compactHost.show();
+        QTest::qWaitForWindowExposed(&compactHost);
+        LoadingOverlay compactPill(&compactHost);
+        compactPill.setTheme(lightTheme);
+        compactPill.setPresentation(LoadingOverlay::Presentation::PreviewPill);
+        compactPill.showProgress(QStringLiteral("正在渲染预览 5/12"), 42);
+        QTest::qWait(230);
+        saveShot(compactHost, QStringLiteral("loading_pill_compact.png"));
+        compactPill.hideNow();
+    }
+
+    // 减少动效：进度直跳、完成态静态停 120ms 后 hideNow
+    {
+        ScopedEnvVar reduced("QINGMO_REDUCE_MOTION", QStringLiteral("1"));
+        QWidget host;
+        host.resize(320, 360);
+        host.setAttribute(Qt::WA_StyledBackground, true);
+        const Theme lightTheme = makeThemeById(QStringLiteral("simple"));
+        host.setStyleSheet(QStringLiteral("background-color: %1;").arg(lightTheme.windowBg.name()));
+        host.show();
+        QTest::qWaitForWindowExposed(&host);
+        LoadingOverlay reducedOverlay(&host);
+        reducedOverlay.setTheme(lightTheme);
+        reducedOverlay.setFileInfo(QStringLiteral("long-document-name-final.markdown"));
+        reducedOverlay.setQueueInfo(2, 5);
+        reducedOverlay.setStage(1, 4, QStringLiteral("正在读取文件 · 1.2 MB"));
+        reducedOverlay.showProgress(QStringLiteral("正在打开文档"), 37);
+        QCoreApplication::processEvents();
+        QVERIFY(reducedOverlay.isReduceMotion());
+        QVERIFY(reducedOverlay.isVisible());
+        QVERIFY(!reducedOverlay.isAnimationRunning());
+        QCOMPARE(reducedOverlay.progress(), 37);
+        QVERIFY(qAbs(reducedOverlay.displayedPercent() - 37.0) < 0.01);
+        saveShot(host, QStringLiteral("loading_reduce_motion_narrow.png"));
+        reducedOverlay.setCompleted(true);
+        QVERIFY(reducedOverlay.isCompleted());
+        QVERIFY(!reducedOverlay.isAnimationRunning());
+        QTest::qWait(40);
+        QVERIFY(reducedOverlay.isVisible());
+        QTRY_VERIFY_WITH_TIMEOUT(!reducedOverlay.isVisible(), 800);
+        QVERIFY(!reducedOverlay.isActive());
+        QVERIFY(!reducedOverlay.isAnimationRunning());
     }
 }
 
