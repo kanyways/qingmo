@@ -22,6 +22,7 @@
 #include "ui/flashcarddialog.h"
 #include "ui/historydialog.h"
 #include "ui/knowledgegraphdialog.h"
+#include "ui/loadingoverlay.h"
 #include "ui/mergedocumentsdialog.h"
 #include "ui/mindmapview.h"
 #include "ui/pluginmanagerdialog.h"
@@ -363,6 +364,22 @@ MainWindow::MainWindow(QWidget* parent)
     mindMapRefreshTimer_->setSingleShot(true);
     mindMapRefreshTimer_->setInterval(200);
     connect(mindMapRefreshTimer_, &QTimer::timeout, this, &MainWindow::refreshMindMap);
+    knowledgeRefreshTimer_ = new QTimer(this);
+    knowledgeRefreshTimer_->setSingleShot(true);
+    knowledgeRefreshTimer_->setInterval(150);
+    connect(knowledgeRefreshTimer_, &QTimer::timeout, this, &MainWindow::refreshKnowledge);
+    workspaceRootTimer_ = new QTimer(this);
+    workspaceRootTimer_->setSingleShot(true);
+    workspaceRootTimer_->setInterval(300);
+    connect(workspaceRootTimer_, &QTimer::timeout, this, [this]() {
+        if (pendingWorkspaceRoot_.isEmpty()) {
+            return;
+        }
+        const QString root = pendingWorkspaceRoot_;
+        pendingWorkspaceRoot_.clear();
+        workspaceIndex_.setRoot(root);
+        refreshKnowledge();
+    });
     loadPreferences();
 
     setWindowTitle(QStringLiteral("QingMo"));
@@ -440,6 +457,23 @@ MainWindow::MainWindow(QWidget* parent)
 
 MainWindow::~MainWindow()
 {
+    if (activeLoadConnection_) {
+        disconnect(activeLoadConnection_);
+        activeLoadConnection_ = QMetaObject::Connection();
+    }
+    ++activeLoadOpId_;
+    pendingOpenQueue_.clear();
+    if (activeLoadTab_) {
+        activeLoadTab_->cancelLoad();
+        activeLoadTab_ = nullptr;
+    }
+    activeLoadPath_.clear();
+    if (knowledgeRefreshTimer_) {
+        knowledgeRefreshTimer_->stop();
+    }
+    if (workspaceRootTimer_) {
+        workspaceRootTimer_->stop();
+    }
     if (qApp) {
         qApp->removeEventFilter(this);
     }
@@ -1360,9 +1394,7 @@ void MainWindow::openFileDialog()
     const QStringList files = QFileDialog::getOpenFileNames(
         this, QStringLiteral("打开文件"), startDir,
         QStringLiteral("Markdown (*.md *.markdown *.mdown *.mkd);;文本文件 (*.txt);;所有文件 (*)"));
-    for (const QString& f : files) {
-        openFile(f);
-    }
+    openFiles(files);
 }
 
 void MainWindow::openFolderDialog()
@@ -1466,9 +1498,22 @@ void MainWindow::openFolder(const QString& path)
 
 void MainWindow::openFiles(const QStringList& paths)
 {
+    bool hasLarge = false;
     for (const QString& p : paths) {
-        openFile(p);
+        if (isLargeFileForAsyncLoad(p)) {
+            hasLarge = true;
+            break;
+        }
     }
+    if (!hasLarge) {
+        // 全部为小文件：保持原有同步循环打开行为（既有测试与交互语义不变）
+        for (const QString& p : paths) {
+            openFile(p);
+        }
+        return;
+    }
+    // 批次中含大文件（>= 256 KiB）：整批按路径顺序进入串行异步打开队列
+    enqueueOpenPaths(paths);
 }
 
 void MainWindow::handleForwardedFiles(const QStringList& paths)
@@ -1523,10 +1568,29 @@ void MainWindow::openFile(const QString& path)
             return;
         }
     }
+    if (activeLoadPath_ == abs) {
+        if (activeLoadTab_) {
+            const int idx = tabs_->indexOf(activeLoadTab_.data());
+            if (idx >= 0) {
+                tabs_->setCurrentIndex(idx);
+                activeLoadTab_->editor()->setFocus();
+            }
+        }
+        return;
+    }
+    if (isPathQueuedOrLoading(abs)) {
+        return;
+    }
+    if (isLargeFileForAsyncLoad(abs)) {
+        // 单个大文件也进入队列（1 项批次），避免同步 loadFile 卡住主线程
+        enqueueOpenPaths(QStringList{abs});
+        return;
+    }
 
     DocumentTab* reuse = nullptr;
     if (DocumentTab* cur = currentTab()) {
-        if (cur->filePath().isEmpty() && !cur->isModified() && cur->editor()->document()->isEmpty()) {
+        if (cur->filePath().isEmpty() && !cur->isModified() && cur->editor()->document()->isEmpty()
+            && !cur->isLoadInProgress() && !cur->isLoading()) {
             reuse = cur;
         }
     }
@@ -1551,6 +1615,419 @@ void MainWindow::openFile(const QString& path)
     }
     tab->editor()->setFocus();
     statusBar()->showMessage(QStringLiteral("已打开：") + abs, 3000);
+}
+
+QString MainWindow::normalizeOpenPath(const QString& path) const
+{
+    if (path.isEmpty()) {
+        return QString();
+    }
+    return QFileInfo(path).absoluteFilePath();
+}
+
+bool MainWindow::isLargeFileForAsyncLoad(const QString& path) const
+{
+    if (path.isEmpty()) {
+        return false;
+    }
+    const QFileInfo fi(path);
+    if (!fi.exists() || fi.isDir()) {
+        return false;
+    }
+    // 仅按文件字节数判断阈值，避免为了估算字符数而同步读取大文件
+    return fi.size() >= DocumentTab::kLargeFileLoadBytes;
+}
+
+bool MainWindow::isPathQueuedOrLoading(const QString& absolutePath) const
+{
+    const QString abs = normalizeOpenPath(absolutePath);
+    if (abs.isEmpty()) {
+        return false;
+    }
+    if (activeLoadPath_ == abs) {
+        return true;
+    }
+    for (const PendingOpen& item : pendingOpenQueue_) {
+        if (normalizeOpenPath(item.path) == abs) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void MainWindow::enqueueOpenPaths(const QStringList& paths)
+{
+    if (paths.isEmpty()) {
+        return;
+    }
+    const bool wasActive = openQueueActive_;
+    QStringList accepted;
+    for (const QString& raw : paths) {
+        if (raw.isEmpty()) {
+            continue;
+        }
+        const QFileInfo fi(raw);
+        if (fi.exists() && fi.isDir()) {
+            openFolder(fi.absoluteFilePath());
+            continue;
+        }
+        const QString abs = normalizeOpenPath(raw);
+        if (DocumentTab* existing = findTabByPath(abs)) {
+            const int idx = tabs_->indexOf(existing);
+            if (idx >= 0) {
+                tabs_->setCurrentIndex(idx);
+                existing->editor()->setFocus();
+            }
+            continue;
+        }
+        if (activeLoadPath_ == abs) {
+            if (activeLoadTab_) {
+                const int idx = tabs_->indexOf(activeLoadTab_.data());
+                if (idx >= 0) {
+                    tabs_->setCurrentIndex(idx);
+                    activeLoadTab_->editor()->setFocus();
+                }
+            }
+            continue;
+        }
+        if (isPathQueuedOrLoading(abs) || accepted.contains(abs)) {
+            continue;
+        }
+        accepted.append(abs);
+    }
+    if (accepted.isEmpty()) {
+        return;
+    }
+    if (!wasActive) {
+        if (workspaceRootTimer_) {
+            workspaceRootTimer_->stop();
+        }
+        if (knowledgeRefreshTimer_ && knowledgeRefreshTimer_->isActive()) {
+            knowledgeRefreshTimer_->stop();
+            pendingKnowledgeRefresh_ = true;
+        }
+        if (openQueueSummaryLabel_) {
+            openQueueSummaryLabel_->clear();
+            openQueueSummaryLabel_->hide();
+        }
+        openQueueActive_ = true;
+        openQueueTotal_ = 0;
+        openQueueCurrent_ = 0;
+        openQueueCompleted_ = 0;
+        openQueueCancelCount_ = 0;
+        openQueueErrors_.clear();
+    }
+    for (const QString& abs : accepted) {
+        pendingOpenQueue_.enqueue(PendingOpen{abs});
+        ++openQueueTotal_;
+    }
+    if (!wasActive) {
+        openQueueCurrent_ = 1;
+        // 延后到事件循环启动：先累积同批/连续追加的全部路径，使首个遮罩即可显示准确的 i/N
+        QTimer::singleShot(0, this, &MainWindow::processNextQueuedOpen);
+    } else {
+        // 批次进行中追加：更新总数并刷新当前遮罩上的队列胶囊
+        updateActiveLoadOverlayQueueInfo();
+    }
+}
+
+void MainWindow::updateActiveLoadOverlayQueueInfo()
+{
+    if (!activeLoadTab_) {
+        return;
+    }
+    const int current = openQueueCurrent_ > 0 ? openQueueCurrent_ : 1;
+    if (LoadingOverlay* overlay = activeLoadTab_->loadingOverlay()) {
+        overlay->setQueueInfo(current, openQueueTotal_);
+    }
+}
+
+void MainWindow::processNextQueuedOpen()
+{
+    if (!openQueueActive_ || activeLoadTab_ || !activeLoadPath_.isEmpty()) {
+        return;
+    }
+    while (!pendingOpenQueue_.isEmpty()) {
+        const PendingOpen item = pendingOpenQueue_.dequeue();
+        const QString abs = normalizeOpenPath(item.path);
+        openQueueCurrent_ = openQueueCompleted_ + 1;
+        if (DocumentTab* existing = findTabByPath(abs)) {
+            // 入队后到开始前已被其他入口打开：跳过并推进
+            const int idx = tabs_->indexOf(existing);
+            if (idx >= 0) {
+                tabs_->setCurrentIndex(idx);
+            }
+            ++openQueueCompleted_;
+            continue;
+        }
+        const QFileInfo fi(abs);
+        if (!fi.exists()) {
+            const QString name = fi.fileName().isEmpty() ? abs : fi.fileName();
+            openQueueErrors_.append(QStringLiteral("%1：%2").arg(name, QStringLiteral("文件不存在")));
+            ++openQueueCompleted_;
+            continue;
+        }
+        if (fi.isDir()) {
+            openFolder(fi.absoluteFilePath());
+            ++openQueueCompleted_;
+            continue;
+        }
+        DocumentTab* reuse = nullptr;
+        if (DocumentTab* cur = currentTab()) {
+            if (cur->filePath().isEmpty() && !cur->isModified() && cur->editor()->document()->isEmpty()
+                && !cur->isLoadInProgress() && !cur->isLoading()) {
+                reuse = cur;
+            }
+        }
+        DocumentTab* tab = reuse ? reuse : addTab();
+        activeLoadTab_ = tab;
+        activeLoadPath_ = abs;
+        activeLoadTabReused_ = (reuse != nullptr);
+        ++activeLoadOpId_;
+        const quint64 opId = activeLoadOpId_;
+        if (activeLoadConnection_) {
+            disconnect(activeLoadConnection_);
+            activeLoadConnection_ = QMetaObject::Connection();
+        }
+        activeLoadConnection_ = connect(
+            tab, &DocumentTab::loadFinished, this,
+            [this, tab, opId, abs](bool ok, const QString& error) {
+                if (opId != activeLoadOpId_ || activeLoadTab_.data() != tab || activeLoadPath_ != abs) {
+                    return;
+                }
+                handleActiveLoadFinished(ok, error);
+            });
+        if (tab->loadingOverlay()) {
+            tab->loadingOverlay()->setQueueInfo(openQueueCurrent_, openQueueTotal_);
+        }
+        tab->beginLoadFile(abs);
+        return;
+    }
+    finishOpenQueueIfDrained();
+}
+
+void MainWindow::handleActiveLoadFinished(bool ok, const QString& error)
+{
+    if (activeLoadConnection_) {
+        disconnect(activeLoadConnection_);
+        activeLoadConnection_ = QMetaObject::Connection();
+    }
+    const QPointer<DocumentTab> tab = activeLoadTab_;
+    const QString abs = activeLoadPath_;
+    const bool reused = activeLoadTabReused_;
+    activeLoadTab_ = nullptr;
+    activeLoadPath_.clear();
+    activeLoadTabReused_ = false;
+    ++activeLoadOpId_;
+    ++openQueueCompleted_;
+    const bool cancelled = !ok && error == QStringLiteral("已取消");
+    if (ok && tab) {
+        DocumentTab* t = tab.data();
+        if (folderRoot_.isEmpty()) {
+            openFolderForQueue(QFileInfo(abs).absolutePath());
+        }
+        if (isWorkspacePath(abs)) {
+            workspaceIndex_.updateFile(QFileInfo(abs).absoluteFilePath());
+        }
+        updateTabTitle(t);
+        scheduleKnowledgeRefresh();
+        rememberRecent(abs);
+        applyPendingSessionRestore(abs, t);
+        if (t == currentTab()) {
+            metaLabel_->setText(t->metaLabel());
+            updateWindowTitle();
+            t->editor()->setFocus();
+            statusBar()->showMessage(QStringLiteral("已打开：") + abs, 3000);
+        }
+    } else {
+        if (cancelled) {
+            ++openQueueCancelCount_;
+        } else {
+            const QString name = QFileInfo(abs).fileName().isEmpty() ? abs : QFileInfo(abs).fileName();
+            openQueueErrors_.append(QStringLiteral("%1：%2")
+                                        .arg(name, error.isEmpty() ? QStringLiteral("打开失败") : error));
+        }
+        if (tab) {
+            DocumentTab* t = tab.data();
+            if (t->loadingOverlay()) {
+                t->loadingOverlay()->hideNow();
+            }
+            if (!reused) {
+                const int idx = tabs_->indexOf(t);
+                if (idx >= 0) {
+                    tabs_->removeTab(idx);
+                }
+                t->deleteLater();
+                if (tabs_->count() == 0) {
+                    newFile();
+                }
+            }
+        }
+    }
+    processNextQueuedOpen();
+}
+
+void MainWindow::cancelActiveLoadTab(DocumentTab* tab, bool countAsCancelled)
+{
+    Q_UNUSED(tab);
+    if (activeLoadConnection_) {
+        disconnect(activeLoadConnection_);
+        activeLoadConnection_ = QMetaObject::Connection();
+    }
+    const QPointer<DocumentTab> active = activeLoadTab_;
+    activeLoadTab_ = nullptr;
+    activeLoadPath_.clear();
+    activeLoadTabReused_ = false;
+    ++activeLoadOpId_;
+    if (countAsCancelled) {
+        ++openQueueCompleted_;
+        ++openQueueCancelCount_;
+    }
+    if (active) {
+        active->cancelLoad();
+    }
+}
+
+void MainWindow::finishOpenQueueIfDrained()
+{
+    if (!openQueueActive_ || activeLoadTab_ || !activeLoadPath_.isEmpty()
+        || !pendingOpenQueue_.isEmpty()) {
+        return;
+    }
+    const int total = openQueueTotal_;
+    const int failed = openQueueErrors_.size();
+    const int cancelled = openQueueCancelCount_;
+    lastOpenQueueErrors_ = openQueueErrors_;
+    QString summary;
+    if (total > 1 || failed > 0 || cancelled > 0) {
+        const int opened = qMax(0, total - failed - cancelled);
+        if (failed > 0) {
+            summary = QStringLiteral("已打开 %1 个文件，%2 个失败：%3")
+                          .arg(opened)
+                          .arg(failed)
+                          .arg(openQueueErrors_.join(QStringLiteral("；")));
+        } else if (cancelled > 0) {
+            summary = QStringLiteral("已打开 %1 个文件，%2 个已取消").arg(opened).arg(cancelled);
+        } else {
+            summary = QStringLiteral("已打开 %1 个文件").arg(opened);
+        }
+    }
+    openQueueActive_ = false;
+    openQueueTotal_ = 0;
+    openQueueCurrent_ = 0;
+    openQueueCompleted_ = 0;
+    openQueueCancelCount_ = 0;
+    openQueueErrors_.clear();
+    if (!pendingSessionActivePath_.isEmpty()) {
+        const QString activePath = pendingSessionActivePath_;
+        pendingSessionActivePath_.clear();
+        if (DocumentTab* activeTab = findTabByPath(activePath)) {
+            const int idx = tabs_->indexOf(activeTab);
+            if (idx >= 0) {
+                tabs_->setCurrentIndex(idx);
+                activeTab->editor()->setFocus();
+            }
+        }
+    }
+    if (!pendingWorkspaceRoot_.isEmpty() && workspaceRootTimer_) {
+        // 整个批次空闲后再重建目录索引，避免批次中周期性扫描阻塞
+        workspaceRootTimer_->start();
+    }
+    if (pendingKnowledgeRefresh_) {
+        pendingKnowledgeRefresh_ = false;
+        scheduleKnowledgeRefresh();
+    }
+    if (!summary.isEmpty() && statusBar()) {
+        // 状态栏非模态汇总：常驻标签避免被后续预览进度状态消息覆盖，同时延后一帧补一条临时消息
+        if (!openQueueSummaryLabel_) {
+            openQueueSummaryLabel_ = new QLabel(statusBar());
+            openQueueSummaryLabel_->setObjectName(QStringLiteral("OpenQueueSummaryLabel"));
+            openQueueSummaryLabel_->setContentsMargins(8, 0, 8, 0);
+            statusBar()->addPermanentWidget(openQueueSummaryLabel_);
+        }
+        openQueueSummaryLabel_->setText(summary);
+        openQueueSummaryLabel_->setToolTip(summary);
+        openQueueSummaryLabel_->show();
+        QTimer::singleShot(0, this, [this, summary]() {
+            if (openQueueActive_ || !statusBar()) {
+                return;
+            }
+            statusBar()->showMessage(summary, 10000);
+        });
+    }
+}
+
+void MainWindow::scheduleKnowledgeRefresh()
+{
+    if (openQueueActive_) {
+        // 批次进行期间只登记一次，待队列全部完成后再刷知识库/反链面板，避免中途阻塞 UI
+        pendingKnowledgeRefresh_ = true;
+        return;
+    }
+    if (knowledgeRefreshTimer_) {
+        knowledgeRefreshTimer_->start();
+    } else {
+        refreshKnowledge();
+    }
+}
+
+void MainWindow::scheduleWorkspaceRootRebuild(const QString& root)
+{
+    if (root.isEmpty()) {
+        return;
+    }
+    pendingWorkspaceRoot_ = root;
+    if (!openQueueActive_) {
+        if (workspaceRootTimer_) {
+            workspaceRootTimer_->start();
+        } else {
+            workspaceIndex_.setRoot(root);
+            pendingWorkspaceRoot_.clear();
+            refreshKnowledge();
+        }
+    }
+}
+
+void MainWindow::openFolderForQueue(const QString& path)
+{
+    const QFileInfo fi(path);
+    if (!fi.isDir()) {
+        return;
+    }
+    folderRoot_ = fi.absoluteFilePath();
+    if (fileTree_) {
+        fileTree_->setRootPath(folderRoot_);
+    }
+    if (searchPanel_) {
+        searchPanel_->setRootPath(folderRoot_);
+    }
+    // 目录索引全量扫描延后执行，避免在异步加载完成回调里同步递归读目录/解析阻塞 UI
+    scheduleWorkspaceRootRebuild(folderRoot_);
+    if (!sidebarVisible_ && actToggleSidebar_) {
+        actToggleSidebar_->setChecked(true);
+    }
+    if (sidebar_ && fileTree_) {
+        sidebar_->setCurrentWidget(fileTree_);
+    }
+    if (statusBar()) {
+        statusBar()->showMessage(QStringLiteral("已打开文件夹：") + folderRoot_, 3000);
+    }
+}
+
+void MainWindow::applyPendingSessionRestore(const QString& absPath, DocumentTab* tab)
+{
+    if (!tab) {
+        return;
+    }
+    const auto it = pendingSessionRestore_.find(absPath);
+    if (it == pendingSessionRestore_.end()) {
+        return;
+    }
+    const PendingSessionState state = it.value();
+    pendingSessionRestore_.erase(it);
+    tab->setCursorPosition(state.cursorPosition);
+    tab->setEditorScroll(state.editorScroll);
+    tab->setPreviewScroll(state.previewScroll);
 }
 
 void MainWindow::rememberRecent(const QString& path)
@@ -1795,16 +2272,24 @@ void MainWindow::closeTab(int index)
     if (!maybeSave(tab)) {
         return;
     }
+    const bool wasActiveLoad = (tab == activeLoadTab_.data());
     if (lastActiveTab_ == tab) {
         lastActiveTab_ = nullptr;
     }
     clearDraftForTab(tab);
+    if (wasActiveLoad) {
+        // 先断开队列回调并递增操作序号，再取消加载，避免 cancelLoad 的 loadFinished 被当成失败
+        cancelActiveLoadTab(tab, true);
+    }
     tabs_->removeTab(index);
     tab->deleteLater();
     if (tabs_->count() == 0) {
         newFile();
     } else {
         onCurrentTabChanged(tabs_->currentIndex());
+    }
+    if (wasActiveLoad && openQueueActive_) {
+        processNextQueuedOpen();
     }
 }
 
@@ -1993,6 +2478,49 @@ bool MainWindow::restoreSession()
     const Session session = store.load();
     if (session.documents.isEmpty()) {
         return false;
+    }
+    QStringList existingPaths;
+    bool hasLarge = false;
+    for (const SessionDocument& sd : session.documents) {
+        if (sd.path.isEmpty() || !QFileInfo::exists(sd.path)) {
+            continue;
+        }
+        existingPaths.append(sd.path);
+        if (isLargeFileForAsyncLoad(sd.path)) {
+            hasLarge = true;
+        }
+    }
+    if (existingPaths.isEmpty()) {
+        return false;
+    }
+    if (hasLarge) {
+        // 会话含大文件：整批进入异步队列，保持会话顺序；光标/滚动在各自加载完成时恢复
+        pendingSessionRestore_.clear();
+        pendingSessionActivePath_.clear();
+        const QString activePath =
+            (session.activeIndex >= 0 && session.activeIndex < session.documents.size())
+                ? normalizeOpenPath(session.documents.at(session.activeIndex).path)
+                : QString();
+        for (const SessionDocument& sd : session.documents) {
+            if (sd.path.isEmpty() || !QFileInfo::exists(sd.path)) {
+                continue;
+            }
+            const QString abs = normalizeOpenPath(sd.path);
+            if (pendingSessionRestore_.contains(abs)) {
+                continue;
+            }
+            PendingSessionState state;
+            state.cursorPosition = sd.cursorPosition;
+            state.editorScroll = sd.editorScroll;
+            state.previewScroll = sd.previewScroll;
+            pendingSessionRestore_.insert(abs, state);
+        }
+        if (!activePath.isEmpty() && pendingSessionRestore_.contains(activePath)) {
+            pendingSessionActivePath_ = activePath;
+        }
+        openFiles(existingPaths);
+        // 返回语义：至少成功入队即视为恢复流程启动成功
+        return openQueueActive_ || !existingPaths.isEmpty();
     }
     int opened = 0;
     int activeTabIndex = -1;

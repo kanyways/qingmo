@@ -10,6 +10,7 @@
 #include <QHash>
 #include <QMainWindow>
 #include <QPointer>
+#include <QQueue>
 #include <QStringList>
 
 class QAction;
@@ -69,6 +70,16 @@ public:
     void startup(const QStringList& filesToOpen);
     /** 接收单实例转发请求：打开文件（可为空）并将主窗口带到前台。 */
     void handleForwardedFiles(const QStringList& paths);
+    /** 多文件异步打开队列是否仍在进行（含等待开始的 0ms 启动定时器与当前加载项）。 */
+    bool isOpenQueueActive() const { return openQueueActive_; }
+    /** 当前正在处理的队列项序号（从 1 开始；空闲时为 0）。 */
+    int openQueueCurrent() const { return openQueueCurrent_; }
+    /** 当前批次队列文件总数（含已完成、失败与等待项；追加打开会累加）。 */
+    int openQueueTotal() const { return openQueueTotal_; }
+    /** 尚在队列中等待开始的文件数。 */
+    int openQueuePendingCount() const { return pendingOpenQueue_.size(); }
+    /** 最近一次批次中失败文件的错误汇总（批次结束保留，供状态栏/测试核对）。 */
+    QStringList lastOpenQueueErrors() const { return lastOpenQueueErrors_; }
 
     /**
      * 将当前工作区导出为离线静态站点（不弹出目录选择对话框）。
@@ -157,6 +168,30 @@ private:
     void scheduleDraftSave();
     void clearDraftForTab(DocumentTab* tab);
     DocumentTab* findTabByPath(const QString& absolutePath) const;
+    /** 文件是否达到异步队列阈值（仅按字节数判断，避免同步读取大文件）。 */
+    bool isLargeFileForAsyncLoad(const QString& path) const;
+    /** 路径是否已在异步打开队列中（当前活动项或等待队列，按绝对路径比较）。 */
+    bool isPathQueuedOrLoading(const QString& absolutePath) const;
+    /** 将一批路径按顺序加入异步打开队列（去重、去目录；含大文件批次统一走异步队列）。 */
+    void enqueueOpenPaths(const QStringList& paths);
+    /** 处理队首文件：创建/复用标签并启动 DocumentTab::beginLoadFile。 */
+    void processNextQueuedOpen();
+    /** 当前活动异步加载完成回调（成功收尾/失败清理并推进队列）。 */
+    void handleActiveLoadFinished(bool ok, const QString& error);
+    /** 队列全部完成：恢复会话激活标签、汇总失败（状态栏非模态）并复位状态。 */
+    void finishOpenQueueIfDrained();
+    /** 取消当前活动队列项（如关闭正在加载的标签）并推进队列。 */
+    void cancelActiveLoadTab(DocumentTab* tab, bool countAsCancelled);
+    /** 更新当前活动标签加载遮罩上的队列胶囊（当前/总数）。 */
+    void updateActiveLoadOverlayQueueInfo();
+    /** 去抖刷新知识库面板，避免异步加载回调里同步做重活。 */
+    void scheduleKnowledgeRefresh();
+    /** 延迟重建工作区索引（队列首文件打开目录时避免同步递归扫描阻塞加载回调）。 */
+    void openFolderForQueue(const QString& path);
+    void scheduleWorkspaceRootRebuild(const QString& root);
+    /** 恢复会话时异步加载文件的待恢复光标/滚动状态。 */
+    void applyPendingSessionRestore(const QString& absPath, DocumentTab* tab);
+    QString normalizeOpenPath(const QString& path) const;
 
     DocumentTab* currentTab() const;
     DocumentTab* tabAt(int index) const;
@@ -349,6 +384,36 @@ private:
     QByteArray splitterState_;
     QPointer<DocumentTab> lastActiveTab_;
     bool syncingIrAction_ = false;
+
+    // 多文件异步打开队列状态
+    struct PendingOpen {
+        QString path;
+    };
+    struct PendingSessionState {
+        int cursorPosition = 0;
+        int editorScroll = 0;
+        int previewScroll = 0;
+    };
+    QQueue<PendingOpen> pendingOpenQueue_;
+    QPointer<DocumentTab> activeLoadTab_;
+    QString activeLoadPath_;
+    bool activeLoadTabReused_ = false;
+    QMetaObject::Connection activeLoadConnection_;
+    quint64 activeLoadOpId_ = 0;
+    bool openQueueActive_ = false;
+    int openQueueTotal_ = 0;
+    int openQueueCurrent_ = 0;
+    int openQueueCompleted_ = 0;
+    int openQueueCancelCount_ = 0;
+    QStringList openQueueErrors_;
+    QStringList lastOpenQueueErrors_;
+    QHash<QString, PendingSessionState> pendingSessionRestore_;
+    QString pendingSessionActivePath_;
+    QTimer* knowledgeRefreshTimer_ = nullptr;
+    QTimer* workspaceRootTimer_ = nullptr;
+    QString pendingWorkspaceRoot_;
+    bool pendingKnowledgeRefresh_ = false;
+    QLabel* openQueueSummaryLabel_ = nullptr;
 };
 
 } // namespace qingmo

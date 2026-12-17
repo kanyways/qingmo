@@ -29,6 +29,7 @@
 #include <QSignalSpy>
 #include <QSpinBox>
 #include <QStatusBar>
+#include <QTabWidget>
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTextBrowser>
@@ -89,6 +90,27 @@ QString joinParts(const SplitPlan& plan)
         joined += part.content;
     }
     return joined;
+}
+
+QTabWidget* mainTabsOf(MainWindow& window)
+{
+    for (QTabWidget* candidate : window.findChildren<QTabWidget*>()) {
+        if (candidate && candidate->tabsClosable()) {
+            return candidate;
+        }
+    }
+    return nullptr;
+}
+
+DocumentTab* tabForPath(MainWindow& window, const QString& path)
+{
+    const QString wanted = QFileInfo(path).absoluteFilePath();
+    for (DocumentTab* tab : window.findChildren<DocumentTab*>()) {
+        if (tab && !tab->filePath().isEmpty() && tab->filePath() == wanted) {
+            return tab;
+        }
+    }
+    return nullptr;
 }
 
 QString makeLargeMarkdownChinese(int minBytes)
@@ -175,6 +197,7 @@ private slots:
     void loadingOverlayComponent();
     void documentTabLargeFileLoading();
     void documentTabAsyncLoadingAndCancellation();
+    void mainWindowMultiFileAsyncQueue();
     void mergeDialogUi();
     void splitDialogUi();
     void mainWindowIntegration();
@@ -1619,6 +1642,228 @@ void DocToolsTests::documentTabAsyncLoadingAndCancellation()
 
     disconnect(renderConn);
     disconnect(progressConn);
+}
+
+void DocToolsTests::mainWindowMultiFileAsyncQueue()
+{
+    ScopedEnvVar motion("QINGMO_REDUCE_MOTION", QStringLiteral("1"));
+    ScopedEnvVar minMs("QINGMO_LOADING_MIN_MS", QStringLiteral("0"));
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    auto makeBig = [&](const QString& name, const QString& sentinel) {
+        const QString path = dir.filePath(name);
+        const QString content = makeLargeMarkdownAscii(258 * 1024)
+            + QStringLiteral("\n\nTAIL %1\n").arg(sentinel);
+        if (!writeUtf8File(path, content)) {
+            return QString();
+        }
+        return path;
+    };
+    const QString p1 = makeBig(QStringLiteral("big-1.md"), QStringLiteral("QUEUE_SENTINEL_1"));
+    const QString p2 = makeBig(QStringLiteral("big-2.md"), QStringLiteral("QUEUE_SENTINEL_2"));
+    const QString p3 = makeBig(QStringLiteral("big-3.md"), QStringLiteral("QUEUE_SENTINEL_3"));
+    const QString p4 = makeBig(QStringLiteral("big-4.md"), QStringLiteral("QUEUE_SENTINEL_4"));
+    const QString p5 = makeBig(QStringLiteral("big-5.md"), QStringLiteral("QUEUE_SENTINEL_5"));
+    const QString p6 = makeBig(QStringLiteral("big-6.md"), QStringLiteral("QUEUE_SENTINEL_6"));
+    const QString p7 = makeBig(QStringLiteral("big-7.md"), QStringLiteral("QUEUE_SENTINEL_7"));
+    const QString p8 = makeBig(QStringLiteral("big-8.md"), QStringLiteral("QUEUE_SENTINEL_8"));
+    for (const QString& path : {p1, p2, p3, p4, p5, p6, p7, p8}) {
+        QVERIFY(!path.isEmpty());
+        QVERIFY(QFileInfo(path).size() >= DocumentTab::kLargeFileLoadBytes);
+    }
+
+    // 1) 单个/批量小文件保持同步打开行为（不进入异步队列）
+    const QString smallA = dir.filePath(QStringLiteral("small-a.md"));
+    const QString smallB = dir.filePath(QStringLiteral("small-b.md"));
+    QVERIFY(writeUtf8File(smallA, QStringLiteral("# 小 A\n\nSMALL_A_SENTINEL\n")));
+    QVERIFY(writeUtf8File(smallB, QStringLiteral("# 小 B\n\nSMALL_B_SENTINEL\n")));
+    {
+        MainWindow window;
+        window.resize(1100, 760);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QCoreApplication::processEvents();
+        window.openFile(smallA);
+        DocumentTab* ta = tabForPath(window, smallA);
+        QVERIFY(ta != nullptr);
+        QCOMPARE(ta->filePath(), QFileInfo(smallA).absoluteFilePath());
+        QVERIFY(ta->editor()->toPlainText().contains(QStringLiteral("SMALL_A_SENTINEL")));
+        QVERIFY(!window.isOpenQueueActive());
+        window.openFiles({smallA, smallB});
+        DocumentTab* tb = tabForPath(window, smallB);
+        QVERIFY(tb != nullptr);
+        QVERIFY(tb->editor()->toPlainText().contains(QStringLiteral("SMALL_B_SENTINEL")));
+        QVERIFY(!window.isOpenQueueActive());
+        QTabWidget* tabs = mainTabsOf(window);
+        QVERIFY(tabs != nullptr);
+        QCOMPARE(tabs->count(), 2);
+    }
+
+    // 2) 3 个大文件批次：openFiles 立即返回、心跳不阻塞、队列信息 i/N 真实推进、去重与顺序
+    {
+        MainWindow window;
+        window.resize(1100, 760);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QCoreApplication::processEvents();
+        QTabWidget* tabs = mainTabsOf(window);
+        QVERIFY(tabs != nullptr);
+
+        QStringList queueSamples;
+        auto sampleOverlay = [&]() {
+            for (DocumentTab* tab : window.findChildren<DocumentTab*>()) {
+                LoadingOverlay* ov = tab ? tab->loadingOverlay() : nullptr;
+                if (!ov) {
+                    continue;
+                }
+                if (ov->isActive() || ov->isVisible()) {
+                    const QString key = QStringLiteral("%1/%2|%3")
+                                            .arg(ov->queueCurrent())
+                                            .arg(ov->queueTotal())
+                                            .arg(ov->fileName());
+                    if (!queueSamples.contains(key)) {
+                        queueSamples.append(key);
+                    }
+                }
+            }
+        };
+        QTimer heartbeat;
+        heartbeat.setInterval(5);
+        QElapsedTimer heartClock;
+        qint64 lastTick = 0;
+        qint64 maxGapMs = 0;
+        int heartTicks = 0;
+        connect(&heartbeat, &QTimer::timeout, this, [&]() {
+            const qint64 now = heartClock.elapsed();
+            if (heartTicks > 0) {
+                maxGapMs = qMax(maxGapMs, now - lastTick);
+            }
+            lastTick = now;
+            ++heartTicks;
+            sampleOverlay();
+        });
+        heartClock.start();
+        heartbeat.start();
+        const qint64 callStart = heartClock.elapsed();
+        window.openFiles({p1, p2, p1, p3});
+        const qint64 callElapsed = heartClock.elapsed() - callStart;
+        QVERIFY2(callElapsed < 50,
+                 qPrintable(QStringLiteral("openFiles blocked %1 ms").arg(callElapsed)));
+        QVERIFY(window.isOpenQueueActive());
+        QCOMPARE(window.openQueueTotal(), 3); // 重复 p1 去重后为 3 项
+        QVERIFY(window.openQueuePendingCount() >= 1);
+        QTRY_VERIFY_WITH_TIMEOUT(!window.isOpenQueueActive(), 60000);
+        heartbeat.stop();
+        sampleOverlay();
+        qInfo().noquote() << QStringLiteral(
+                                 "open queue 3 large files: openFiles=%1ms maxGap=%2ms ticks=%3 total=%4ms")
+                                 .arg(callElapsed)
+                                 .arg(maxGapMs)
+                                 .arg(heartTicks)
+                                 .arg(heartClock.elapsed());
+        QVERIFY2(maxGapMs < 80,
+                 qPrintable(QStringLiteral("queue max heartbeat gap %1 ms (ticks=%2)")
+                                .arg(maxGapMs)
+                                .arg(heartTicks)));
+        QVERIFY2(heartTicks >= 5,
+                 qPrintable(QStringLiteral("heartbeat ticks=%1").arg(heartTicks)));
+        QCOMPARE(tabs->count(), 3);
+        const QStringList expected = {p1, p2, p3};
+        const QStringList sentinels = {QStringLiteral("QUEUE_SENTINEL_1"),
+                                       QStringLiteral("QUEUE_SENTINEL_2"),
+                                       QStringLiteral("QUEUE_SENTINEL_3")};
+        for (int i = 0; i < expected.size(); ++i) {
+            auto* tab = qobject_cast<DocumentTab*>(tabs->widget(i));
+            QVERIFY(tab != nullptr);
+            QCOMPARE(tab->filePath(), QFileInfo(expected.at(i)).absoluteFilePath());
+            QVERIFY2(tab->editor()->toPlainText().contains(sentinels.at(i)),
+                     qPrintable(QStringLiteral("tab %1 missing content").arg(i)));
+            QVERIFY(!tab->loadingOverlay()->isVisible());
+        }
+        QVERIFY2(queueSamples.contains(QStringLiteral("1/3|big-1.md")),
+                 qPrintable(queueSamples.join(QStringLiteral(" ; "))));
+        QVERIFY2(queueSamples.contains(QStringLiteral("2/3|big-2.md")),
+                 qPrintable(queueSamples.join(QStringLiteral(" ; "))));
+        QVERIFY2(queueSamples.contains(QStringLiteral("3/3|big-3.md")),
+                 qPrintable(queueSamples.join(QStringLiteral(" ; "))));
+
+        // 标签按序可切、预览按需恢复完成
+        auto* lastTab = qobject_cast<DocumentTab*>(tabs->widget(2));
+        QVERIFY(lastTab != nullptr);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            lastTab->preview()->toPlainText().contains(QStringLiteral("QUEUE_SENTINEL_3")), 30000);
+        tabs->setCurrentIndex(0);
+        QCoreApplication::processEvents();
+        QCOMPARE(tabs->currentIndex(), 0);
+        auto* firstTab = qobject_cast<DocumentTab*>(tabs->widget(0));
+        QVERIFY(firstTab != nullptr);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            firstTab->preview()->toPlainText().contains(QStringLiteral("QUEUE_SENTINEL_1")), 30000);
+        QVERIFY(!firstTab->isLoading());
+        QVERIFY(!firstTab->loadingOverlay()->isVisible());
+
+        // 重复路径再次打开：聚焦已有标签，不入队、不新增标签
+        window.openFiles({p1});
+        QCoreApplication::processEvents();
+        QVERIFY(!window.isOpenQueueActive());
+        QCOMPARE(tabs->count(), 3);
+        QCOMPARE(tabs->currentIndex(), 0);
+    }
+
+    // 3) 单文件大文件 openFile 入队（1 项）+ 批次失败继续（缺失/二进制）+ 无模态阻塞/残留
+    {
+        MainWindow window;
+        window.resize(1100, 760);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QCoreApplication::processEvents();
+        QTabWidget* tabs = mainTabsOf(window);
+        QVERIFY(tabs != nullptr);
+
+        QElapsedTimer singleClock;
+        singleClock.start();
+        window.openFile(p4);
+        QVERIFY(singleClock.elapsed() < 80);
+        QVERIFY(window.isOpenQueueActive());
+        QCOMPARE(window.openQueueTotal(), 1);
+        QTRY_VERIFY_WITH_TIMEOUT(!window.isOpenQueueActive(), 30000);
+        DocumentTab* t4 = tabForPath(window, p4);
+        QVERIFY(t4 != nullptr);
+        QVERIFY(t4->editor()->toPlainText().contains(QStringLiteral("QUEUE_SENTINEL_4")));
+        QCOMPARE(tabs->count(), 1);
+
+        const QString missingPath = dir.filePath(QStringLiteral("missing-large.md"));
+        const QString binaryPath = dir.filePath(QStringLiteral("binary-large.md"));
+        QVERIFY(writeRawFile(binaryPath, QByteArray(300 * 1024, '\0')));
+        QVERIFY(QFileInfo(binaryPath).size() >= DocumentTab::kLargeFileLoadBytes);
+        window.openFiles({p5, missingPath, binaryPath});
+        QVERIFY(window.isOpenQueueActive());
+        QCOMPARE(window.openQueueTotal(), 3);
+        QTRY_VERIFY_WITH_TIMEOUT(!window.isOpenQueueActive(), 40000);
+        QCOMPARE(window.lastOpenQueueErrors().size(), 2);
+        const QString errorsJoined = window.lastOpenQueueErrors().join(QStringLiteral("|"));
+        QVERIFY(errorsJoined.contains(QStringLiteral("missing-large.md")));
+        QVERIFY(errorsJoined.contains(QStringLiteral("binary-large.md")));
+        QCOMPARE(tabs->count(), 2);
+        QVERIFY(tabForPath(window, p4) != nullptr);
+        DocumentTab* t5 = tabForPath(window, p5);
+        QVERIFY(t5 != nullptr);
+        QVERIFY(t5->editor()->toPlainText().contains(QStringLiteral("QUEUE_SENTINEL_5")));
+        QVERIFY(tabForPath(window, missingPath) == nullptr);
+        QVERIFY(tabForPath(window, binaryPath) == nullptr);
+        QLabel* summaryLabel = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT(
+            (summaryLabel = window.findChild<QLabel*>(QStringLiteral("OpenQueueSummaryLabel"))) != nullptr
+                && summaryLabel->text().contains(QStringLiteral("2 个失败")),
+            5000);
+        QVERIFY(QApplication::activeModalWidget() == nullptr);
+        for (DocumentTab* tab : window.findChildren<DocumentTab*>()) {
+            QVERIFY(!tab->loadingOverlay()->isVisible());
+            QVERIFY(!tab->loadingOverlay()->isActive());
+        }
+    }
+
 }
 
 void DocToolsTests::mergeDialogUi()
