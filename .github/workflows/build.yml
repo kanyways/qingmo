@@ -728,20 +728,68 @@ jobs:
           "$QT_PREFIX/bin/qmake" -v
 
       - name: Build (macOS arm64)
-        timeout-minutes: 25
+        timeout-minutes: 35
         run: |
           set -euo pipefail
           VERSION="$(sed -n 's/^project(QingMo VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt | head -1)"
           [ -n "${VERSION}" ] || VERSION="0.1.0"
           echo ">>> QingMo ${VERSION} macOS arm64 构建（Qt: $("${QT_PREFIX}/bin/qmake" -query QT_VERSION)，前缀: ${QT_PREFIX}）"
-          echo ">>> [$(date -u +%H:%M:%S)] cmake configure"
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_PREFIX_PATH="${QT_PREFIX}" \
-              -DCMAKE_OSX_ARCHITECTURES=arm64 \
-              -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
-              -DQINGMO_BUILD_TESTS=ON -DQINGMO_BUILD_BENCH=OFF
-          echo ">>> [$(date -u +%H:%M:%S)] cmake build"
-          cmake --build build --parallel
+          export PYTHONUNBUFFERED=1
+          python3 - <<'PY'
+          import os
+          import selectors
+          import signal
+          import subprocess
+          import sys
+          import time
+
+          def run_target(label, args, timeout_s):
+              print(f">>> [{time.strftime('%H:%M:%S')}] {label}: {' '.join(args)}", flush=True)
+              start = time.time()
+              proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      text=True, bufsize=1, start_new_session=True)
+              sel = selectors.DefaultSelector()
+              sel.register(proc.stdout, selectors.EVENT_READ)
+              deadline = start + timeout_s
+              while True:
+                  if proc.poll() is not None:
+                      break
+                  remaining = deadline - time.time()
+                  if remaining <= 0:
+                      print(f"!!! [{time.strftime('%H:%M:%S')}] {label} TIMEOUT after {timeout_s}s", flush=True)
+                      try:
+                          os.killpg(proc.pid, signal.SIGKILL)
+                      except ProcessLookupError:
+                          pass
+                      try:
+                          proc.wait(timeout=5)
+                      except Exception:
+                          pass
+                      sys.exit(124)
+                  for _key, _mask in sel.select(timeout=min(1.0, remaining)):
+                      line = proc.stdout.readline()
+                      if line:
+                          print(f"[{time.strftime('%H:%M:%S')}] {line}", end="", flush=True)
+              rest = proc.stdout.read()
+              if rest:
+                  print(rest, end="", flush=True)
+              rc = proc.wait()
+              print(f">>> [{time.strftime('%H:%M:%S')}] {label} done rc={rc} ({time.time() - start:.1f}s)", flush=True)
+              if rc != 0:
+                  sys.exit(rc)
+
+          qt_prefix = os.environ["QT_PREFIX"]
+          run_target("configure", [
+              "cmake", "-S", ".", "-B", "build", "-DCMAKE_BUILD_TYPE=Release",
+              f"-DCMAKE_PREFIX_PATH={qt_prefix}",
+              "-DCMAKE_OSX_ARCHITECTURES=arm64", "-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0",
+              "-DQINGMO_BUILD_TESTS=ON", "-DQINGMO_BUILD_BENCH=OFF"
+          ], 180)
+          run_target("litehtml", ["cmake", "--build", "build", "--target", "litehtml", "--parallel"], 240)
+          run_target("qingmo_highfidelity", ["cmake", "--build", "build", "--target", "qingmo_highfidelity", "--parallel"], 180)
+          run_target("QingMo", ["cmake", "--build", "build", "--target", "QingMo", "--parallel"], 300)
+          run_target("all-tests", ["cmake", "--build", "build", "--parallel"], 420)
+          PY
           echo ">>> [$(date -u +%H:%M:%S)] build done"
 
       - name: Test, Quick Look and package (macOS arm64)
