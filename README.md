@@ -40,7 +40,7 @@
 
 | 平台 | 架构 / 最低系统 | 构建与验证状态 |
 | --- | --- | --- |
-| Linux x64 | x86_64，内核 5.15+ / glibc 2.28+ | **已实机验证**；Debian 10 容器（glibc 2.28）生成自包含便携包与 deepin 布局 deb |
+| Linux x64 | x86_64，内核 5.15+ / glibc 2.28+ | **已实机验证**；Debian 10 容器（glibc 2.28）生成自包含便携包与标准 `/usr` 布局 deb |
 | Linux arm64 | aarch64，系统 Qt 5.15 | 由 GitHub Actions 构建，未实机验证 |
 | Windows x64 | x86_64，Windows 7 SP1–11 兼容配置 | 由 GitHub Actions 构建，未实机验证，未签名 |
 | macOS Intel | x86_64，macOS 10.15 Catalina+ | 由 GitHub Actions 构建，未实机验证，未签名 / 未公证 |
@@ -58,7 +58,7 @@
 当前 Linux x64 产物：
 
 - `qingmo-0.1.0-linux-x64.tar.gz`：自包含便携包，内置 Qt 运行库与插件，解压即用
-- `com.qingmo.editor_0.1.0-1_amd64.deb`：deepin 布局安装包（安装到 `/opt/apps/com.qingmo.editor`）
+- `com.qingmo.editor_0.1.0-1_amd64.deb`：标准 Debian 安装包（`/usr/bin/qingmo`、`/usr/lib/qingmo`、`/usr/share/applications` 等）
 
 ```bash
 # 便携包

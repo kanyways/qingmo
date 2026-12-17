@@ -42,7 +42,7 @@ RUN cmake -S /src -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
 RUN bash /src/packaging/bundle_linux.sh /build /opt/qt/5.15.2/gcc_64 \
       /opt/portable/qingmo-linux-x64 /src/examples/welcome.md
 
-# 组装 deepin 布局 deb
+# 组装标准 /usr 布局 deb（/usr/bin/qingmo + /usr/lib/qingmo + /usr/share）
 ARG APPID=com.qingmo.editor
 ARG VERSION=0.1.0
 ARG DEB_VERSION=0.1.0-1

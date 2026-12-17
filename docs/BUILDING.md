@@ -66,10 +66,10 @@ QT_QPA_PLATFORM=offscreen ctest --test-dir build --output-on-failure
 
 ### Linux x64 自包含包与 deb
 
-Linux x64 发布只提供自包含包（内置 Qt 运行库与插件）与 deepin 布局 deb，不提供依赖本机 Qt 环境的 x64 native 包。
+Linux x64 发布只提供自包含包（内置 Qt 运行库与插件）与标准 `/usr` 布局 deb，不提供依赖本机 Qt 环境的 x64 native 包。
 
 - 最低运行环境：内核 5.15+、glibc 2.28+（已在 Linux x64 桌面环境实机验证；未在更老内核测试）。
-- CI `linux` job 在 `ubuntu-latest` 上启动 Debian 10（glibc 2.28）容器内联编译、运行测试、组装便携目录 `qingmo-linux-x64/` 与 deepin 布局 deb，并上传 `QingMo-linux-x64` artifacts（包含 `qingmo-0.1.0-linux-x64.tar.gz` 与 `com.qingmo.editor_0.1.0-1_amd64.deb`）。
+- CI `linux` job 在 `ubuntu-latest` 上启动 Debian 10（glibc 2.28）容器内联编译、运行测试、组装便携目录 `qingmo-linux-x64/` 与标准 `/usr` 布局 deb，并上传 `QingMo-linux-x64` artifacts（包含 `qingmo-0.1.0-linux-x64.tar.gz` 与 `com.qingmo.editor_0.1.0-1_amd64.deb`）。
 - 容器构建所需资源与辅助文件位于 `packaging/`（`Dockerfile`、desktop / MIME 定义、便携包与 deb 组装资源等）。
 - 便携包会把 Qt 库与插件（含 `QSQLITE` 驱动）、示例、许可文档一并打包，并附带用户级桌面入口注册脚本 `install-desktop.sh`。
 
@@ -77,7 +77,7 @@ Linux x64 发布只提供自包含包（内置 Qt 运行库与插件）与 deepi
 
 ```bash
 sudo dpkg -i com.qingmo.editor_0.1.0-1_amd64.deb
-qingmo
+qingmo            # 实际可执行文件：/usr/lib/qingmo/qingmo（/usr/bin/qingmo 为其软链接）
 sudo apt-get remove com.qingmo.editor
 ```
 
@@ -215,7 +215,7 @@ CI 上传 `QingMo-freebsd-x64` artifacts（`QingMo-*-freebsd-x64.tar.gz`）。�
 
 | Job | Runner / 环境 | 产物与说明 | Artifact 名称 |
 | --- | --- | --- | --- |
-| `linux` | `ubuntu-latest`，Debian 10（glibc 2.28）容器 | 自包含便携 tar.gz + deepin 布局 deb；缓存 Qt 5.15.2 归档 | `QingMo-linux-x64` |
+| `linux` | `ubuntu-latest`，Debian 10（glibc 2.28）容器 | 自包含便携 tar.gz + 标准 `/usr` 布局 deb；缓存 Qt 5.15.2 归档 | `QingMo-linux-x64` |
 | `linux-arm64` | `ubuntu-24.04-arm`，系统 Qt 5.15 + `fonts-noto-cjk` | arm64 native tar.gz + arm64 deb | `QingMo-linux-arm64` |
 | `windows` | `windows-latest`，MSYS2 MinGW64 | Windows x64 zip（Windows 7 SP1+ 兼容清单） | `QingMo-win64` |
 | `macos-intel` | `macos-15-intel` + Qt 5.15.2 clang_64 | x86_64 dmg（最低 macOS 10.15） | `QingMo-macos-x86_64` |

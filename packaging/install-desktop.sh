@@ -41,7 +41,7 @@ SRC_ICON="$SELF_DIR/share/icons/hicolor/256x256/apps/$APPID.png"
 [ -f "$SRC_ICON" ] || { echo "❌ 缺少图标 $SRC_ICON"; exit 1; }
 
 mkdir -p "$APPLICATIONS_DIR" "$MIME_DIR" "$ICON_DIR"
-# 用便携包实际路径替换桌面蓝本中的 Exec（蓝本默认指向 deb 的 /opt 布局）
+# 用便携包实际路径替换桌面蓝本中的 Exec（蓝本默认指向 deb 的 /usr/bin/qingmo）
 awk -v bin="$BIN" '/^Exec=/{ print "Exec=\"" bin "\" %F"; next } { print }' "$SRC_DESKTOP" > "$DESKTOP_FILE"
 chmod 644 "$DESKTOP_FILE"
 cp -f "$SRC_MIME" "$MIME_FILE"

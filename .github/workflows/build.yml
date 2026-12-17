@@ -7,7 +7,7 @@ on:
 
 # 多平台/多架构构建矩阵（构建与打包逻辑全部内联，不依赖仓库内外部脚本）；
 # 全部必需平台构建成功后由 release job 自动发布/更新 GitHub Release 并上传各平台包：
-#   - Linux x86_64（Debian 10 容器 / glibc 2.28，自包含便携包 + deepin deb）
+#   - Linux x86_64（Debian 10 容器 / glibc 2.28，自包含便携包 + 标准 /usr 布局 deb）
 #   - Linux ARM64/aarch64（GitHub ARM64 runner 系统 Qt 5.15，原生构建 tar.gz + 系统 Qt 依赖 deb）
 #   - Windows x64（MSYS2 MinGW64 + Qt5 + Ninja，便携 zip）
 #   - macOS Intel x86_64（Qt 5.15.2 clang_64，dmg）

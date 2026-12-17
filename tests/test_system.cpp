@@ -627,10 +627,20 @@ void TestSystem::linuxDesktopAndMimePackaging()
         QVERIFY2(globs.contains(pattern), qPrintable(pattern));
     }
 
-    // deb 脚本安装 MIME 到 /usr/share/mime/packages 并刷新数据库
+    // desktop 蓝本默认使用标准 /usr/bin/qingmo，不再包含 deepin /opt/apps 布局
+    QVERIFY(!desktop.contains(QStringLiteral("/opt/apps")));
+    QCOMPARE(entries.value(QStringLiteral("Exec")), QStringLiteral("/usr/bin/qingmo %F"));
+
+    // deb 脚本使用标准 /usr 布局安装（/usr/bin/qingmo -> /usr/lib/qingmo/qingmo，MIME/图标/文档到 /usr/share）
     const QString makeDeb = readSourceFile(QStringLiteral("packaging/make_deb.sh"));
     QVERIFY(makeDeb.contains(QStringLiteral("$APPID.mime.xml")));
     QVERIFY(makeDeb.contains(QStringLiteral("/usr/share/mime/packages")));
+    QVERIFY(makeDeb.contains(QStringLiteral("/usr/lib/qingmo")));
+    QVERIFY(makeDeb.contains(QStringLiteral("$STAGE/usr/bin/qingmo")));
+    QVERIFY(makeDeb.contains(QStringLiteral("Exec=/usr/bin/qingmo %F")));
+    QVERIFY(makeDeb.contains(QStringLiteral("/usr/share/applications")));
+    QVERIFY(makeDeb.contains(QStringLiteral("/usr/share/doc/$APPID")));
+    QVERIFY(!makeDeb.contains(QStringLiteral("/opt/apps")));
     QVERIFY(makeDeb.contains(QStringLiteral("update-mime-database")));
     QVERIFY(makeDeb.contains(QStringLiteral("xdg-mime default")));
 
