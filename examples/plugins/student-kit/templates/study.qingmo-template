@@ -1,0 +1,21 @@
+{
+  "format": "qingmo-template",
+  "version": 1,
+  "exportedAt": "2026-12-17T00:00:00Z",
+  "templates": [
+    {
+      "name": "复习提纲",
+      "description": "按章节梳理知识点与自测问题",
+      "category": "学习",
+      "content": "# {{title}}复习提纲\n\n- 日期：{{date}}\n\n## 核心概念\n\n- \n\n## 自测问题\n\n1. \n",
+      "variables": ["title", "date"]
+    },
+    {
+      "name": "读书笔记",
+      "description": "摘录、概括与行动清单",
+      "category": "学习",
+      "content": "# 《书名》读书笔记\n\n- 日期：{{date}}\n\n## 核心观点\n\n- \n\n## 摘录\n\n> \n\n## 行动清单\n\n- [ ] \n",
+      "variables": ["date"]
+    }
+  ]
+}

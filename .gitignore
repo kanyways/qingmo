@@ -1,0 +1,22 @@
+# 构建与缓存（可再生成，禁止入库）
+build/
+docker-build/
+qingmo-build-tmp/
+qingmo-linux-x64/
+releases/
+*.part
+*.deb
+*.AppImage
+*.dmg
+*.zip
+
+# 编辑器 / 系统杂项
+.DS_Store
+*~
+*.swp
+.vscode/
+.idea/
+
+# 本地原生构建 / 便携目录
+build-linux-native-*/
+dist/

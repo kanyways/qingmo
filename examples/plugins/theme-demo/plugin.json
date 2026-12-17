@@ -1,0 +1,55 @@
+{
+  "format": "qingmo-plugin",
+  "id": "com.example.theme-demo",
+  "name": "晨雾主题与导出样式",
+  "version": "1.0.0",
+  "author": "Example Author",
+  "license": "MIT",
+  "description": "演示 Phase 2：提供浅色/暗色两套自定义主题与一份净化导出样式",
+  "qingmoVersion": ">=0.1.0 <1.0.0",
+  "apiVersion": 1,
+  "permissions": ["exportStyles", "themes"],
+  "contributes": {
+    "exportStyles": ["styles/export.css"],
+    "themes": [
+      {
+        "id": "mist-light",
+        "name": "晨雾·浅色",
+        "dark": false,
+        "background": "#F2F5F7",
+        "panel": "#FFFFFF",
+        "editorBg": "#FBFCFD",
+        "text": "#1B2430",
+        "muted": "#5C6B7A",
+        "accent": "#2563EB",
+        "border": "#D7DEE6",
+        "previewBg": "#FBFCFD",
+        "previewText": "#1B2430",
+        "codeBg": "#EEF2F6",
+        "codeText": "#1F3A5F",
+        "quoteBg": "#EAF1F8",
+        "quoteText": "#33475B",
+        "selection": "#D6E4FF"
+      },
+      {
+        "id": "mist-dark",
+        "name": "晨雾·暗色",
+        "dark": true,
+        "background": "#10151C",
+        "panel": "#171D26",
+        "editorBg": "#121820",
+        "text": "#E8EDF3",
+        "muted": "#9AA7B5",
+        "accent": "#7AA2F7",
+        "border": "#263140",
+        "previewBg": "#121820",
+        "previewText": "#E8EDF3",
+        "codeBg": "#1A222D",
+        "codeText": "#9CDCFE",
+        "quoteBg": "#1B2430",
+        "quoteText": "#C7D2DE",
+        "selection": "#2B3B50"
+      }
+    ]
+  }
+}

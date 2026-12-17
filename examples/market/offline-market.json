@@ -1,0 +1,28 @@
+{
+  "format": "qingmo-market",
+  "version": 1,
+  "name": "离线精选模板",
+  "updatedAt": "2026-12-17T00:00:00Z",
+  "items": [
+    {
+      "id": "com.example.academic",
+      "title": "学术写作模板包",
+      "version": "1.2.0",
+      "author": "Example Author",
+      "license": "MIT",
+      "category": "学术",
+      "tags": [
+        "论文",
+        "引用"
+      ],
+      "summary": "开题、论文提纲与文献综述模板。",
+      "preview": "# 预览\n开题报告结构与检查清单……",
+      "path": "packages/academic.qingmo-template",
+      "sha256": "a87a7b73df2486a6f20ab47ae246a013b85ab89f3c4e2340895e92595219e7a0",
+      "size": 724,
+      "templateCount": 2,
+      "installs": 1200,
+      "minQingmoVersion": ">=0.1.0"
+    }
+  ]
+}

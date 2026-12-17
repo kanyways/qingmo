@@ -1,0 +1,39 @@
+<RCC>
+  <qresource prefix="/">
+    <file>res/RES_README</file>
+    <file>res/SAMPLES.tex</file>
+    <file>res/fonts/base/cmex10.ttf</file>
+    <file>res/fonts/base/cmmi10.ttf</file>
+    <file>res/fonts/base/cmmib10.ttf</file>
+    <file>res/fonts/euler/eufb10.ttf</file>
+    <file>res/fonts/euler/eufm10.ttf</file>
+    <file>res/fonts/latin/bi10.ttf</file>
+    <file>res/fonts/latin/bx10.ttf</file>
+    <file>res/fonts/latin/cmr10.ttf</file>
+    <file>res/fonts/latin/i10.ttf</file>
+    <file>res/fonts/latin/optional/cmbx10.ttf</file>
+    <file>res/fonts/latin/optional/cmbxti10.ttf</file>
+    <file>res/fonts/latin/optional/cmss10.ttf</file>
+    <file>res/fonts/latin/optional/cmssbx10.ttf</file>
+    <file>res/fonts/latin/optional/cmssi10.ttf</file>
+    <file>res/fonts/latin/optional/cmti10.ttf</file>
+    <file>res/fonts/latin/optional/cmtt10.ttf</file>
+    <file>res/fonts/latin/r10.ttf</file>
+    <file>res/fonts/latin/sb10.ttf</file>
+    <file>res/fonts/latin/sbi10.ttf</file>
+    <file>res/fonts/latin/si10.ttf</file>
+    <file>res/fonts/latin/ss10.ttf</file>
+    <file>res/fonts/latin/tt10.ttf</file>
+    <file>res/fonts/licences/Knuth_License.txt</file>
+    <file>res/fonts/licences/License_for_dsrom.txt</file>
+    <file>res/fonts/licences/OFL.txt</file>
+    <file>res/fonts/maths/cmbsy10.ttf</file>
+    <file>res/fonts/maths/cmsy10.ttf</file>
+    <file>res/fonts/maths/msam10.ttf</file>
+    <file>res/fonts/maths/msbm10.ttf</file>
+    <file>res/fonts/maths/optional/dsrom10.ttf</file>
+    <file>res/fonts/maths/rsfs10.ttf</file>
+    <file>res/fonts/maths/special.ttf</file>
+    <file>res/fonts/maths/stmary10.ttf</file>
+  </qresource>
+</RCC>

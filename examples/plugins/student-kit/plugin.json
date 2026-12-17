@@ -1,0 +1,27 @@
+{
+  "format": "qingmo-plugin",
+  "id": "com.example.student-kit",
+  "name": "学习笔记工具箱",
+  "version": "1.0.0",
+  "author": "Example Author",
+  "license": "MIT",
+  "description": "提供学习笔记模板与两个安全编辑命令",
+  "qingmoVersion": ">=0.1.0 <1.0.0",
+  "apiVersion": 1,
+  "permissions": ["templates", "commands"],
+  "contributes": {
+    "templates": ["templates/study.qingmo-template"],
+    "commands": [
+      {
+        "id": "insert-review",
+        "title": "插入复习提纲",
+        "action": { "type": "insertText", "text": "# 复习提纲 {{date}}\n\n- " }
+      },
+      {
+        "id": "wrap-bold",
+        "title": "加粗选区",
+        "action": { "type": "wrapSelection", "prefix": "**", "suffix": "**", "placeholder": "粗体文本" }
+      }
+    ]
+  }
+}

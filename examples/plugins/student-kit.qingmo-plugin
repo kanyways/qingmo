@@ -1,0 +1,47 @@
+{
+  "format": "qingmo-plugin-bundle",
+  "version": 1,
+  "manifest": {
+    "format": "qingmo-plugin",
+    "id": "com.example.student-kit",
+    "name": "学习笔记工具箱",
+    "version": "1.0.0",
+    "author": "Example Author",
+    "license": "MIT",
+    "description": "提供学习笔记模板与两个安全编辑命令",
+    "qingmoVersion": ">=0.1.0 <1.0.0",
+    "apiVersion": 1,
+    "permissions": [
+      "templates",
+      "commands"
+    ],
+    "contributes": {
+      "templates": [
+        "templates/study.qingmo-template"
+      ],
+      "commands": [
+        {
+          "id": "insert-review",
+          "title": "插入复习提纲",
+          "action": {
+            "type": "insertText",
+            "text": "# 复习提纲 {{date}}\n\n- "
+          }
+        },
+        {
+          "id": "wrap-bold",
+          "title": "加粗选区",
+          "action": {
+            "type": "wrapSelection",
+            "prefix": "**",
+            "suffix": "**",
+            "placeholder": "粗体文本"
+          }
+        }
+      ]
+    }
+  },
+  "files": {
+    "templates/study.qingmo-template": "{\n  \"format\": \"qingmo-template\",\n  \"version\": 1,\n  \"exportedAt\": \"2026-12-17T00:00:00Z\",\n  \"templates\": [\n    {\n      \"name\": \"复习提纲\",\n      \"description\": \"按章节梳理知识点与自测问题\",\n      \"category\": \"学习\",\n      \"content\": \"# {{title}}复习提纲\\n\\n- 日期：{{date}}\\n\\n## 核心概念\\n\\n- \\n\\n## 自测问题\\n\\n1. \\n\",\n      \"variables\": [\"title\", \"date\"]\n    },\n    {\n      \"name\": \"读书笔记\",\n      \"description\": \"摘录、概括与行动清单\",\n      \"category\": \"学习\",\n      \"content\": \"# 《书名》读书笔记\\n\\n- 日期：{{date}}\\n\\n## 核心观点\\n\\n- \\n\\n## 摘录\\n\\n> \\n\\n## 行动清单\\n\\n- [ ] \\n\",\n      \"variables\": [\"date\"]\n    }\n  ]\n}\n"
+  }
+}

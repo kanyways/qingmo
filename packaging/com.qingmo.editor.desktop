@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Name=QingMo
+Name[zh_CN]=青墨
+GenericName=Markdown Editor
+GenericName[zh_CN]=Markdown 编辑器
+Comment=Lightweight cross-platform Markdown editor
+Comment[zh_CN]=轻量跨平台 Markdown 编辑器
+Exec=/opt/apps/com.qingmo.editor/files/qingmo/qingmo %F
+Icon=com.qingmo.editor
+Terminal=false
+Categories=Utility;TextEditor;Office;
+MimeType=text/markdown;text/x-markdown;application/x-markdown;text/plain;
+Keywords=markdown;editor;md;qingmo;
+StartupWMClass=QingMo
+StartupNotify=true
+X-Deepin-AppID=com.qingmo.editor
+X-Deepin-Vendor=user-custom

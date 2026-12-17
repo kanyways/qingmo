@@ -1,0 +1,32 @@
+Windows Registry Editor Version 5.00
+
+; QingMo Markdown 文件关联模板（当前用户 HKCU，无需管理员权限）
+; 使用前请把 C:\Program Files\QingMo\QingMo.exe 替换为实际安装路径；
+; 推荐直接运行 register-file-association.ps1 自动检测路径。
+
+[HKEY_CURRENT_USER\Software\Classes\QingMo.Markdown]
+@="QingMo Markdown Document"
+
+[HKEY_CURRENT_USER\Software\Classes\QingMo.Markdown\DefaultIcon]
+@="\"C:\\Program Files\\QingMo\\QingMo.exe\",0"
+
+[HKEY_CURRENT_USER\Software\Classes\QingMo.Markdown\shell\open\command]
+@="\"C:\\Program Files\\QingMo\\QingMo.exe\" \"%1\""
+
+[HKEY_CURRENT_USER\Software\Classes\.md]
+@="QingMo.Markdown"
+
+[HKEY_CURRENT_USER\Software\Classes\.markdown]
+@="QingMo.Markdown"
+
+[HKEY_CURRENT_USER\Software\Classes\.mdown]
+@="QingMo.Markdown"
+
+[HKEY_CURRENT_USER\Software\Classes\.mkd]
+@="QingMo.Markdown"
+
+[HKEY_CURRENT_USER\Software\Classes\.mkdn]
+@="QingMo.Markdown"
+
+[HKEY_CURRENT_USER\Software\Classes\.mdwn]
+@="QingMo.Markdown"

@@ -1,0 +1,23 @@
+QingMo 对 MicroTeX（MIT，NanoMichael/MicroTeX）的本地修改记录：
+
+1. src/latex.cpp
+   - queryResourceLocation 支持 Qt 资源路径（以 ':' 开头，如 ":/res"），
+     使字体/XML 可随应用以 Qt 资源内嵌，无需运行时部署 res 目录。
+   - 移除 std::filesystem 依赖，改用标准 C fopen 探测资源标记文件，
+     修复 GCC 8 需额外链接 stdc++fs 以及 asprintf 结果被 delete 的问题。
+2. src/utils/xml_loader.h（新增）
+   - 统一 XML 加载：Qt 资源路径走 QFile，普通路径走 tinyxml2::XMLDocument::LoadFile。
+3. src/res/parser/font_parser.h、src/res/parser/formula_parser.cpp
+   - 改用 loadXmlDocument，使 XML 资源可通过 Qt 资源路径加载。
+4. src/atom/atom_row.cpp
+   - RowAtom::createBox 为二元运算符/关系符（\times、+、=、\le 等）补充断行点，
+     修复 SymbolAtom 不触发 BreakMarkAtom 导致 maxWidth 自动换行不生效的问题。
+5. 移除 res/greek、res/cyrillic（其 LICENSE 为 GNU GPLv3，与商用宽松许可要求冲突）
+   及 src/core/formula.cpp 中对应的扩展字母表注册。
+   - 数学希腊字母仍由内置 Computer Modern 字体（\alpha..\omega）渲染；
+     原始 Unicode 希腊字母在 src/rendering/mathrenderer.cpp 中映射为 LaTeX 命令。
+
+第三方依赖：
+- third_party/tinyxml2/：tinyxml2（zlib 许可，见 LICENSE.txt），原样引入未修改。
+- res/fonts/licences/：Computer Modern 等字体原始许可（Knuth / dsrom / OFL 1.1）。
+  当前 res/fonts 仅保留上述许可覆盖的字体。

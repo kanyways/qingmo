@@ -1,0 +1,832 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+# 多平台/多架构构建矩阵（构建与打包逻辑全部内联，不依赖仓库内外部脚本）：
+#   - Linux x86_64（Debian 10 容器 / glibc 2.28，自包含便携包 + deepin deb）
+#   - Linux ARM64/aarch64（GitHub ARM64 runner 系统 Qt 5.15，原生构建 tar.gz + 系统 Qt 依赖 deb）
+#   - Windows x64（MSYS2 MinGW64 + Qt5 + Ninja，便携 zip）
+#   - macOS Intel x86_64（Qt 5.15.2 clang_64，dmg）
+#   - macOS Apple Silicon arm64（Homebrew qt@5 arm64，dmg）
+#   - FreeBSD x64（实验性，vmactions/freebsd-vm，未本地验证）
+# 说明：MSYS2 mingw32 仓库已下架 mingw-w64-i686-qt5-base/cmake 等 i686 包，Windows x86（32 位）不再纳入 CI。
+
+jobs:
+  linux:
+    name: Linux x64 (glibc 2.28, portable)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Qt 5.15.2 archives
+        uses: actions/cache@v4
+        with:
+          path: docker-build/qt
+          key: qt-5.15.2-linux-${{ hashFiles('CMakeLists.txt') }}
+
+      # 宿主核对会用 ldd 检查便携包内的 Qt 平台插件（libqxcb/libqxcb-egl-integration 等）；
+      # 这些 X11/xcb/EGL 库属于目标桌面系统依赖，不在便携包内，需在 CI 宿主补齐后 ldd 才能解析。
+      - name: Install host desktop runtime libs (bundle ldd verification)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 \
+            libxcb-shape0 libxcb-util1 libxcb-xinerama0 libxcb-xkb1 \
+            libxkbcommon-x11-0 libegl1 libgl1
+
+      - name: Build portable + deb in Debian 10 container
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^project(QingMo VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt | head -1)"
+          [ -n "${VERSION}" ] || VERSION="0.1.0"
+          APPID="com.qingmo.editor"
+          DEB_VERSION="${VERSION}-1"
+          QT_VERSION="5.15.2"
+          QT_BASE_ARCHIVE="5.15.2-0-202011130601qtbase-Linux-RHEL_7_6-GCC-Linux-RHEL_7_6-X86_64.7z"
+          QT_ICU_ARCHIVE="5.15.2-0-202011130601icu-linux-Rhel7.2-x64.7z"
+          QT_MIRROR="${QT_MIRROR:-https://mirrors.ustc.edu.cn/qtproject/online/qtsdkrepository/linux_x64/desktop/qt5_5152/qt.qt5.5152.gcc_64}"
+          QT_FALLBACK="https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt5_5152/qt.qt5.5152.gcc_64"
+
+          CACHE_DIR="$PWD/docker-build"
+          QT_CACHE="${CACHE_DIR}/qt"
+          BUILD_DIR="$PWD/qingmo-build-tmp"
+          BUNDLE_DIR="$PWD/qingmo-linux-x64"
+          RELEASE_DIR="$PWD/releases/linux"
+          DEB_FILE="${RELEASE_DIR}/${APPID}_${DEB_VERSION}_amd64.deb"
+          TAR_FILE="${RELEASE_DIR}/qingmo-${VERSION}-linux-x64.tar.gz"
+          mkdir -p "${QT_CACHE}" "${RELEASE_DIR}"
+          trap 'rm -rf "${BUILD_DIR}"' EXIT
+
+          echo ">>> QingMo ${VERSION} Linux 构建（Qt ${QT_VERSION} / debian:buster）"
+
+          # ---------- 1. Qt 下载缓存 ----------
+          fetch_qt() {
+              local name="$1"
+              local dest="${QT_CACHE}/$1"
+              if [ -s "${dest}" ] && [ "$(stat -c%s "${dest}")" -gt 1000000 ]; then
+                  return 0
+              fi
+              for base in "${QT_MIRROR}" "${QT_FALLBACK}"; do
+                  echo "→ 下载 ${name} ..."
+                  if curl -fSL --connect-timeout 15 --retry 2 --max-time 300 -o "${dest}.part" "${base}/${name}"; then
+                      mv -f "${dest}.part" "${dest}"
+                      return 0
+                  fi
+                  rm -f "${dest}.part"
+                  echo "   ⚠️ ${base} 下载失败，尝试下一个源"
+              done
+              echo "❌ 无法下载 ${name}"
+              exit 1
+          }
+          fetch_qt "${QT_BASE_ARCHIVE}"
+          fetch_qt "${QT_ICU_ARCHIVE}"
+
+          # ---------- 2. 准备 Docker 构建上下文（硬链接避免复制大文件） ----------
+          rm -rf "${BUILD_DIR}"
+          mkdir -p "${BUILD_DIR}/src" "${BUILD_DIR}/third_party" "${BUILD_DIR}/tests" \
+                   "${BUILD_DIR}/examples" "${BUILD_DIR}/packaging"
+          cp -f CMakeLists.txt LICENSE "${BUILD_DIR}/"
+          if [ -f README.md ]; then cp -f README.md "${BUILD_DIR}/"; fi
+          if [ -f THIRD_PARTY_NOTICES.md ]; then cp -f THIRD_PARTY_NOTICES.md "${BUILD_DIR}/"; fi
+          cp -a src/. "${BUILD_DIR}/src/"
+          cp -a third_party/. "${BUILD_DIR}/third_party/"
+          cp -a tests/. "${BUILD_DIR}/tests/"
+          cp -a examples/. "${BUILD_DIR}/examples/"
+          cp -a packaging/. "${BUILD_DIR}/packaging/"
+          ln -f "${QT_CACHE}/${QT_BASE_ARCHIVE}" "${BUILD_DIR}/qtbase.7z"
+          ln -f "${QT_CACHE}/${QT_ICU_ARCHIVE}" "${BUILD_DIR}/icu.7z"
+
+          # ---------- 3. Docker 构建 ----------
+          IMAGE="qingmo-linux-builder:${VERSION}"
+          echo ">>> Docker 构建（首次需下载安装 buster 构建依赖，约 1~3 分钟；之后走层缓存）..."
+          docker build \
+              -f "${BUILD_DIR}/packaging/Dockerfile" \
+              --build-arg APPID="${APPID}" \
+              --build-arg VERSION="${VERSION}" \
+              --build-arg DEB_VERSION="${DEB_VERSION}" \
+              -t "${IMAGE}" "${BUILD_DIR}"
+
+          # ---------- 4. 拷出产物 ----------
+          echo ">>> 拷出产物 ..."
+          CID=$(docker create "${IMAGE}" /bin/true)
+          rm -rf "${BUNDLE_DIR}"
+          docker cp "${CID}:/opt/bundle" "${BUNDLE_DIR}"
+          docker cp "${CID}:/tmp/qingmo.deb" "${DEB_FILE}"
+          docker cp "${CID}:/tmp/qingmo-linux-x64.tar.gz" "${TAR_FILE}"
+          docker rm "${CID}" > /dev/null
+
+          # ---------- 5. 宿主核对（依赖 + glibc + 符号版本 + 冒烟） ----------
+          echo ">>> 宿主核对 ..."
+          HOST_GLIBC="$(ldd --version | head -1 | grep -oE '[0-9]+\.[0-9]+$')"
+          echo "    宿主 glibc 上限: ${HOST_GLIBC}"
+          [ -x "${BUNDLE_DIR}/qingmo" ] || { echo "❌ bundle 缺少可执行 qingmo"; exit 1; }
+
+          check_glibc() {
+              local f="$1"
+              local need
+              need="$(objdump -T "$f" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/GLIBC_//' | sort -uV | tail -1)"
+              if [ -z "${need}" ]; then
+                  return 0
+              fi
+              if [ "$(printf '%s\n%s\n' "${HOST_GLIBC}" "${need}" | sort -V | tail -1)" != "${HOST_GLIBC}" ]; then
+                  echo "!! $(basename "$f") 需要 GLIBC_${need}，宿主只有 ${HOST_GLIBC}"
+                  return 1
+              fi
+              return 0
+          }
+
+          RC=0
+          # 依赖解析必须落到 bundle 内（不能指向宿主不存在的 Qt 路径）
+          if env -u LD_LIBRARY_PATH -u QT_PLUGIN_PATH ldd "${BUNDLE_DIR}/qingmo" 2>&1 | grep -q "not found"; then
+              echo "!! 缺失依赖:"
+              env -u LD_LIBRARY_PATH ldd "${BUNDLE_DIR}/qingmo" | grep "not found" || true
+              RC=1
+          fi
+          while read -r f; do
+              check_glibc "$f" || RC=1
+              if env -u LD_LIBRARY_PATH ldd "$f" 2>&1 | grep -q "not found"; then
+                  echo "!! $(basename "$f") 缺失依赖:"
+                  env -u LD_LIBRARY_PATH ldd "$f" | grep "not found" || true
+                  RC=1
+              fi
+          done < <(find "${BUNDLE_DIR}" -type f \( -name 'qingmo' -o -name '*.so*' \))
+          if [ "${RC}" = 0 ]; then
+              echo "    GLIBC 版本检查: 通过（符号需求 ≤ 宿主）"
+          else
+              echo "    GLIBC 版本检查: 未通过"
+              echo "❌ 宿主核对未通过"
+              exit 1
+          fi
+
+          # 宿主冒烟测试（不使用宿主 Qt，只靠 bundle 自身）
+          TMP_HOME="$(mktemp -d)"
+          HOME="${TMP_HOME}" XDG_CONFIG_HOME="${TMP_HOME}/.config" QT_QPA_PLATFORM=offscreen \
+              env -u LD_LIBRARY_PATH -u QT_PLUGIN_PATH "${BUNDLE_DIR}/qingmo" --smoke-test examples/welcome.md
+          rm -rf "${TMP_HOME}"
+          echo "    ✅ 便携包宿主冒烟测试通过"
+
+          # deb 信息核对
+          dpkg-deb -f "${DEB_FILE}" Package Version Architecture
+          echo "    ✅ deb 结构核对通过"
+
+          # ---------- 6. 清理构建上下文 ----------
+          rm -rf "${BUILD_DIR}"
+
+          echo "=========================================="
+          echo "✅ 成功！QingMo ${VERSION} 已打包:"
+          echo "   便携目录:   ${BUNDLE_DIR}"
+          echo "   便携压缩包: ${TAR_FILE} ($(du -h "${TAR_FILE}" | cut -f1))"
+          echo "   deb 安装包: ${DEB_FILE} ($(du -h "${DEB_FILE}" | cut -f1))"
+          echo "=========================================="
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: QingMo-linux-x64
+          path: |
+            releases/linux/*.deb
+            releases/linux/*.tar.gz
+
+  linux-arm64:
+    name: Linux ARM64 (aarch64, system Qt 5.15)
+    # GitHub 托管 ARM64 runner（公共仓库可用；若账号不支持可改为 ubuntu-22.04-arm 或自建 arm64 runner）
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies (system Qt 5.15)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config libgl-dev \
+            qtbase5-dev qtbase5-dev-tools libqt5sql5-sqlite fonts-noto-cjk
+
+      - name: Build, test and package native ARM64
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^project(QingMo VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt | head -1)"
+          [ -n "${VERSION}" ] || VERSION="0.1.0"
+          TAG="arm64"
+          DEB_ARCH="arm64"
+          BUILD_DIR="build-linux-native-${TAG}"
+          echo ">>> QingMo ${VERSION} Linux 原生构建（架构: arm64 → ${TAG}，deb: ${DEB_ARCH}）"
+
+          # ---------- 配置与编译 ----------
+          cmake -S . -B "${BUILD_DIR}" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DQINGMO_BUILD_TESTS=ON -DQINGMO_BUILD_BENCH=OFF
+          echo ">>> 编译（-j$(nproc)）"
+          cmake --build "${BUILD_DIR}" --parallel "$(nproc)"
+          [ -x "${BUILD_DIR}/QingMo" ] || { echo "❌ 未找到 ${BUILD_DIR}/QingMo" >&2; exit 1; }
+
+          # ---------- 测试 ----------
+          echo ">>> 运行测试"
+          TMP_CFG="$(mktemp -d)"
+          trap 'rm -rf "${TMP_CFG}"' EXIT
+          "${BUILD_DIR}/test_core"
+          QT_QPA_PLATFORM=offscreen XDG_CONFIG_HOME="${TMP_CFG}" "${BUILD_DIR}/test_system"
+          QT_QPA_PLATFORM=offscreen XDG_CONFIG_HOME="${TMP_CFG}" \
+              ctest --test-dir "${BUILD_DIR}" --output-on-failure
+
+          # ---------- 组装便携目录 ----------
+          BUNDLE_NAME="QingMo-linux-${TAG}-native"
+          BUNDLE_DIR="dist/${BUNDLE_NAME}"
+          rm -rf "${BUNDLE_DIR}"
+          mkdir -p "${BUNDLE_DIR}/share/applications" "${BUNDLE_DIR}/share/mime/packages" \
+                   "${BUNDLE_DIR}/share/icons/hicolor/256x256/apps" "${BUNDLE_DIR}/qingmo-plugins"
+
+          cp -f "${BUILD_DIR}/QingMo" "${BUNDLE_DIR}/qingmo"
+          chmod 755 "${BUNDLE_DIR}/qingmo"
+          cp -f packaging/com.qingmo.editor.desktop "${BUNDLE_DIR}/share/applications/com.qingmo.editor.desktop"
+          cp -f packaging/com.qingmo.editor.mime.xml "${BUNDLE_DIR}/share/mime/packages/com.qingmo.editor.xml"
+          cp -f packaging/com.qingmo.editor.png "${BUNDLE_DIR}/share/icons/hicolor/256x256/apps/com.qingmo.editor.png"
+          cp -f packaging/install-desktop.sh "${BUNDLE_DIR}/install-desktop.sh"
+          chmod 755 "${BUNDLE_DIR}/install-desktop.sh"
+          if [ -d examples ]; then cp -a examples "${BUNDLE_DIR}/examples"; fi
+          if [ -d examples/plugins/student-kit ]; then
+              cp -a examples/plugins/student-kit "${BUNDLE_DIR}/qingmo-plugins/student-kit"
+          fi
+          for f in LICENSE THIRD_PARTY_NOTICES.md README.md; do
+              if [ -f "${f}" ]; then cp -f "${f}" "${BUNDLE_DIR}/${f}"; fi
+          done
+          cat > "${BUNDLE_DIR}/README-linux-native.txt" <<EOF
+          QingMo ${VERSION} Linux ${TAG} 原生构建（系统 Qt 5.15）
+
+          运行要求：
+            - 目标机需安装 Qt 5.15 运行库：Qt5 Core / Gui / Widgets / PrintSupport / Concurrent / Sql / Network，
+              以及 SQLite 驱动插件（Debian/Ubuntu 包名：libqt5core5a libqt5gui5 libqt5widgets5
+              libqt5printsupport5 libqt5concurrent5 libqt5sql5 libqt5sql5-sqlite libqt5network5；
+              若使用 Qt 官方安装包，可设置 LD_LIBRARY_PATH 指向其 lib 目录）。
+            - 首次运行：
+                ./qingmo examples/welcome.md
+            - 注册当前用户桌面入口与 Markdown 文件关联：
+                ./install-desktop.sh          # 卸载： ./install-desktop.sh --uninstall
+
+          说明：本包未内置 Qt 动态库（与 Linux x64 自包含 Docker 包不同）。
+          适合在目标架构上使用发行版 Qt 5.15 原生构建/分发。
+          EOF
+
+          # 冒烟测试（离屏，使用系统 Qt 运行库）
+          TMP_HOME="$(mktemp -d)"
+          if QT_QPA_PLATFORM=offscreen HOME="${TMP_HOME}" XDG_CONFIG_HOME="${TMP_HOME}/.config" \
+                  QINGMO_SINGLE_INSTANCE_KEY="qingmo-smoke-$RANDOM-$$" \
+                  "${BUNDLE_DIR}/qingmo" --smoke-test examples/welcome.md; then
+              echo "    ✅ 便携目录冒烟测试通过"
+          else
+              rm -rf "${TMP_HOME}"
+              echo "❌ 便携目录冒烟测试失败（请检查 Qt 5.15 运行库/offscreen 插件/QSQLITE 驱动）" >&2
+              exit 1
+          fi
+          rm -rf "${TMP_HOME}"
+          echo "    ✅ 便携目录: ${BUNDLE_DIR}"
+
+          # ---------- 打包 tar.gz ----------
+          mkdir -p releases/linux
+          TAR_FILE="releases/linux/qingmo-${VERSION}-linux-${TAG}-native.tar.gz"
+          tar -C dist -czf "${TAR_FILE}" "${BUNDLE_NAME}"
+          echo "    ✅ 便携压缩包: ${TAR_FILE} ($(du -h "${TAR_FILE}" | cut -f1))"
+
+          # ---------- 可选：系统 Qt 依赖 deb（dpkg-deb 可用且主机架构匹配） ----------
+          if command -v dpkg-deb >/dev/null 2>&1; then
+              HOST_DEB_ARCH=""
+              if command -v dpkg >/dev/null 2>&1; then
+                  HOST_DEB_ARCH="$(dpkg --print-architecture 2>/dev/null || true)"
+              fi
+              if [ -z "${HOST_DEB_ARCH}" ] || [ "${HOST_DEB_ARCH}" = "${DEB_ARCH}" ]; then
+                  STAGE="$(mktemp -d)"
+                  mkdir -p "${STAGE}/DEBIAN" "${STAGE}/usr/bin" "${STAGE}/usr/share/applications" \
+                           "${STAGE}/usr/share/mime/packages" "${STAGE}/usr/share/icons/hicolor/256x256/apps" \
+                           "${STAGE}/usr/lib/qingmo"
+                  cp -f "${BUILD_DIR}/QingMo" "${STAGE}/usr/bin/qingmo"
+                  chmod 755 "${STAGE}/usr/bin/qingmo"
+                  cp -a "${BUNDLE_DIR}/examples" "${STAGE}/usr/lib/qingmo/examples" 2>/dev/null || true
+                  cp -a "${BUNDLE_DIR}/qingmo-plugins" "${STAGE}/usr/lib/qingmo/qingmo-plugins" 2>/dev/null || true
+                  awk '/^Exec=/{ print "Exec=/usr/bin/qingmo %F"; next } { print }' \
+                      packaging/com.qingmo.editor.desktop > "${STAGE}/usr/share/applications/com.qingmo.editor.desktop"
+                  chmod 644 "${STAGE}/usr/share/applications/com.qingmo.editor.desktop"
+                  cp -f packaging/com.qingmo.editor.mime.xml "${STAGE}/usr/share/mime/packages/com.qingmo.editor.xml"
+                  cp -f packaging/com.qingmo.editor.png "${STAGE}/usr/share/icons/hicolor/256x256/apps/com.qingmo.editor.png"
+                  cat > "${STAGE}/DEBIAN/control" <<EOF
+          Package: qingmo-native
+          Version: ${VERSION}-1
+          Section: editors
+          Priority: optional
+          Architecture: ${DEB_ARCH}
+          Depends: libc6, libstdc++6, libqt5core5a (>= 5.15) | libqt5core5, libqt5gui5 (>= 5.15) | libqt5gui5-gles, libqt5widgets5 (>= 5.15), libqt5printsupport5 (>= 5.15), libqt5concurrent5 (>= 5.15), libqt5sql5 (>= 5.15), libqt5network5 (>= 5.15), libqt5sql5-sqlite
+          Recommends: xdg-utils, shared-mime-info
+          Installed-Size: $(du -sk "${STAGE}" | cut -f1)
+          Maintainer: QingMo Developers <qingmo@localhost>
+          Description: QingMo - lightweight cross-platform Markdown editor (system Qt 5.15 build, ${TAG})
+           QingMo (青墨) is a lightweight Markdown editor written in C++17 with
+           Qt 5.15 Widgets and md4c. This build links against the distribution Qt 5.15
+           instead of bundling Qt libraries; intended for native packaging.
+          EOF
+                  cat > "${STAGE}/DEBIAN/postinst" <<'EOF'
+          #!/bin/bash
+          set -e
+          if command -v update-mime-database >/dev/null 2>&1; then update-mime-database /usr/share/mime || true; fi
+          if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database /usr/share/applications || true; fi
+          if command -v gtk-update-icon-cache >/dev/null 2>&1; then gtk-update-icon-cache -f -t /usr/share/icons/hicolor || true; fi
+          exit 0
+          EOF
+                  cat > "${STAGE}/DEBIAN/postrm" <<'EOF'
+          #!/bin/bash
+          set -e
+          if command -v update-mime-database >/dev/null 2>&1; then update-mime-database /usr/share/mime || true; fi
+          if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database /usr/share/applications || true; fi
+          if command -v gtk-update-icon-cache >/dev/null 2>&1; then gtk-update-icon-cache -f -t /usr/share/icons/hicolor || true; fi
+          exit 0
+          EOF
+                  chmod 755 "${STAGE}/DEBIAN/postinst" "${STAGE}/DEBIAN/postrm"
+                  DEB_FILE="releases/linux/qingmo-native_${VERSION}-1_${DEB_ARCH}.deb"
+                  dpkg-deb --build --root-owner-group "${STAGE}" "${DEB_FILE}" >/dev/null
+                  echo "    ✅ deb 包: ${DEB_FILE} ($(du -h "${DEB_FILE}" | cut -f1))"
+                  rm -rf "${STAGE}"
+              else
+                  echo "    ℹ️ 跳过 deb（主机 deb 架构 ${HOST_DEB_ARCH} ≠ 目标 ${DEB_ARCH}）"
+              fi
+          fi
+
+          echo "=========================================="
+          echo "✅ 成功！QingMo ${VERSION} Linux ${TAG} 原生构建完成"
+          echo "   便携目录:   ${BUNDLE_DIR}"
+          echo "   便携压缩包: ${TAR_FILE}"
+          echo "=========================================="
+
+      - name: Upload Linux ARM64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: QingMo-linux-arm64
+          path: |
+            releases/linux/qingmo-*-linux-arm64-native.tar.gz
+            releases/linux/qingmo-native_*-1_arm64.deb
+
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-qt5-base
+
+      # setup-msys2@v2 默认把 MSYS2 安装到临时目录（D:\a\_temp\msys64），
+      # 不再是 C:\msys64；通过 action 输出 msys2-location 取得真实安装路径。
+      - name: Build, test and package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
+              $PSNativeCommandUseErrorActionPreference = $false
+          }
+          $Msys2Root = "${{ steps.msys2.outputs.msys2-location }}"
+          if (-not $Msys2Root -or -not (Test-Path $Msys2Root)) {
+              Write-Host "[ERROR] 未找到 MSYS2 目录: $Msys2Root"
+              exit 1
+          }
+          $mingw64 = Join-Path $Msys2Root "mingw64"
+          $mingwBin = Join-Path $mingw64 "bin"
+          $msysBin = Join-Path $Msys2Root "usr\bin"
+          if (-not (Test-Path $mingwBin)) {
+              Write-Host "[ERROR] 未找到 $mingwBin"
+              exit 1
+          }
+          if (Test-Path $msysBin) { $env:PATH = "$mingwBin;$msysBin;$env:PATH" } else { $env:PATH = "$mingwBin;$env:PATH" }
+
+          $Version = "0.1.0"
+          $cmakeFile = Join-Path (Get-Location) "CMakeLists.txt"
+          if (Test-Path $cmakeFile) {
+              $m = Select-String -Path $cmakeFile -Pattern 'project\(QingMo VERSION ([0-9.]+)' | Select-Object -First 1
+              if ($null -ne $m -and $m.Matches.Count -gt 0) { $Version = $m.Matches[0].Groups[1].Value }
+          }
+
+          $qtPrefix = $null
+          foreach ($cand in @($mingw64, (Join-Path $mingw64 "qt5"))) {
+              if ((Test-Path (Join-Path $cand "lib\cmake\Qt5\Qt5Config.cmake")) -or (Test-Path (Join-Path $cand "bin\qmake.exe"))) {
+                  $qtPrefix = $cand
+                  break
+              }
+          }
+          if (-not $qtPrefix) {
+              Write-Host "[ERROR] 未找到 Qt5 前缀（需安装 mingw-w64-x86_64-qt5-base）"
+              exit 1
+          }
+          function Find-Tool([string]$Name, [string[]]$Candidates) {
+              foreach ($c in $Candidates) {
+                  if ($c -and (Test-Path $c)) { return (Resolve-Path $c).Path }
+              }
+              $cmd = Get-Command $Name -ErrorAction SilentlyContinue
+              if ($null -ne $cmd) { return $cmd.Source }
+              return $null
+          }
+          function To-CmakePath([string]$p) { return $p.Replace('\', '/') }
+
+          $gcc = Find-Tool "gcc" @((Join-Path $mingwBin "gcc.exe"))
+          $gpp = Find-Tool "g++" @((Join-Path $mingwBin "g++.exe"))
+          $cmake = Find-Tool "cmake" @((Join-Path $mingwBin "cmake.exe"), (Join-Path $msysBin "cmake.exe"))
+          $ninja = Find-Tool "ninja" @((Join-Path $mingwBin "ninja.exe"))
+          if (-not $gcc -or -not $gpp -or -not $cmake -or -not $ninja) {
+              Write-Host "[ERROR] 工具链缺失：gcc=$gcc g++=$gpp cmake=$cmake ninja=$ninja"
+              exit 1
+          }
+
+          $buildDir = "build-windows-x64"
+          Write-Host ">>> CMake 配置（MSYS2: $Msys2Root, Qt: $qtPrefix）"
+          $configureArgs = @(
+              "-S", ".", "-B", $buildDir, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
+              "-DCMAKE_PREFIX_PATH=$(To-CmakePath $qtPrefix)",
+              "-DCMAKE_C_COMPILER=$(To-CmakePath $gcc)",
+              "-DCMAKE_CXX_COMPILER=$(To-CmakePath $gpp)",
+              "-DQINGMO_BUILD_TESTS=ON", "-DQINGMO_BUILD_BENCH=OFF"
+          )
+          & $cmake @configureArgs
+          if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] CMake 配置失败（退出码 $LASTEXITCODE）"; exit 1 }
+
+          Write-Host ">>> 编译（--parallel 4）"
+          & $cmake --build $buildDir --parallel 4
+          if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] 编译失败（退出码 $LASTEXITCODE）"; exit 1 }
+
+          $appExe = Join-Path $buildDir "QingMo.exe"
+          if (-not (Test-Path $appExe)) { Write-Host "[ERROR] 未找到 $appExe"; exit 1 }
+          Write-Host "    [OK] 已生成 $appExe"
+
+          # ---------- 局部测试（core + system） ----------
+          Write-Host ">>> 运行测试"
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $env:PATH = "$(Join-Path $qtPrefix 'bin');$mingwBin;$env:PATH"
+          foreach ($t in @("test_core", "test_system")) {
+              $exe = Join-Path $buildDir ($t + ".exe")
+              if (-not (Test-Path $exe)) { Write-Host "[ERROR] 未找到 $exe"; exit 1 }
+              Write-Host "    > $exe"
+              $exeAbs = (Resolve-Path $exe).Path
+              $buildAbs = (Resolve-Path $buildDir).Path
+              $logFile = Join-Path $buildAbs ($t + ".log")
+              $errFile = Join-Path $buildAbs ($t + ".err.log")
+              $proc = Start-Process -FilePath $exeAbs -NoNewWindow -Wait -PassThru `
+                  -RedirectStandardOutput $logFile -RedirectStandardError $errFile
+              Get-Content -Path $logFile -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+              Get-Content -Path $errFile -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+              $rc = $proc.ExitCode
+              if ($rc -ne 0) { Write-Host "[ERROR] $t 失败（退出码 $rc）"; exit 1 }
+              Write-Host "    [OK] $t 通过"
+          }
+
+          # ---------- 组装便携目录 ----------
+          Write-Host ">>> 组装便携目录"
+          $distDir = "dist\QingMo-win64"
+          if (Test-Path $distDir) { Remove-Item -Recurse -Force $distDir }
+          New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+          Copy-Item -Path $appExe -Destination (Join-Path $distDir "QingMo.exe") -Force
+          $distAbs = (Resolve-Path $distDir).Path
+
+          if (Test-Path "examples") {
+              $examplesDst = Join-Path $distDir "examples"
+              New-Item -ItemType Directory -Path $examplesDst -Force | Out-Null
+              Copy-Item -Path (Join-Path "examples" "*") -Destination $examplesDst -Recurse -Force
+          }
+          if (Test-Path "examples\plugins") {
+              $pluginsDst = Join-Path $distDir "qingmo-plugins"
+              New-Item -ItemType Directory -Path $pluginsDst -Force | Out-Null
+              Get-ChildItem -Path "examples\plugins" -Directory | ForEach-Object {
+                  Copy-Item -Path $_.FullName -Destination $pluginsDst -Recurse -Force
+              }
+          }
+          if (Test-Path "packaging\windows") {
+              Copy-Item -Path (Join-Path "packaging\windows" "*") -Destination $distDir -Recurse -Force
+          }
+          foreach ($doc in @("README.md", "LICENSE", "THIRD_PARTY_NOTICES.md")) {
+              if (Test-Path $doc) { Copy-Item -Path $doc -Destination (Join-Path $distDir $doc) -Force }
+          }
+
+          # windeployqt：部署 Qt DLL/插件（platforms/imageformats/iconengines/styles/sqldrivers）
+          $windeploy = Find-Tool "windeployqt" @(
+              (Join-Path $qtPrefix "bin\windeployqt.exe"),
+              (Join-Path $qtPrefix "bin\windeployqt-qt5.exe"),
+              (Join-Path $mingwBin "windeployqt.exe"),
+              (Join-Path $mingwBin "windeployqt-qt5.exe")
+          )
+          if (-not $windeploy) { Write-Host "[ERROR] 未找到 windeployqt"; exit 1 }
+          $distExe = Join-Path $distAbs "QingMo.exe"
+          Write-Host ">>> windeployqt 部署 Qt 运行库与插件"
+          & $windeploy --release --no-translations --compiler-runtime $distExe
+          if ($LASTEXITCODE -ne 0) {
+              Write-Host "    [WARN] windeployqt --compiler-runtime 失败，尝试不带 --compiler-runtime 重试"
+              & $windeploy --release --no-translations $distExe
+              if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] windeployqt 失败（退出码 $LASTEXITCODE）"; exit 1 }
+          }
+
+          # 可选：附带 Qt 标准对话框中文翻译（Qt 安装提供时）
+          $translationCandidates = @(
+              (Join-Path $qtPrefix "translations\qtbase_zh_CN.qm"),
+              (Join-Path $qtPrefix "share\qt5\translations\qtbase_zh_CN.qm"),
+              (Join-Path $mingw64 "share\qt5\translations\qtbase_zh_CN.qm")
+          )
+          foreach ($tr in $translationCandidates) {
+              if (Test-Path $tr) {
+                  $trDst = Join-Path $distDir "translations"
+                  New-Item -ItemType Directory -Path $trDst -Force | Out-Null
+                  Copy-Item -Path $tr -Destination (Join-Path $trDst "qtbase_zh_CN.qm") -Force
+                  break
+              }
+          }
+          # 显式补齐 SQLite 驱动（历史版本/数据库视图依赖 QSQLITE）；windeployqt 正常已复制，缺失时从 Qt 前缀复制
+          $sqliteFound = $false
+          foreach ($rel in @("sqldrivers\qsqlite.dll", "sqldrivers\qsqlite-qt5.dll", "plugins\sqldrivers\qsqlite.dll", "plugins\sqldrivers\qsqlite-qt5.dll")) {
+              if (Test-Path (Join-Path $distDir $rel)) { $sqliteFound = $true; break }
+          }
+          if (-not $sqliteFound) {
+              foreach ($sc in @(
+                  (Join-Path $qtPrefix "share\qt5\plugins\sqldrivers\qsqlite.dll"),
+                  (Join-Path $qtPrefix "share\qt5\plugins\sqldrivers\qsqlite-qt5.dll"),
+                  (Join-Path $qtPrefix "plugins\sqldrivers\qsqlite.dll"),
+                  (Join-Path $qtPrefix "plugins\sqldrivers\qsqlite-qt5.dll"),
+                  (Join-Path $mingw64 "share\qt5\plugins\sqldrivers\qsqlite.dll"),
+                  (Join-Path $mingw64 "share\qt5\plugins\sqldrivers\qsqlite-qt5.dll")
+              )) {
+                  if (Test-Path $sc) {
+                      $sqliteDst = Join-Path $distDir "sqldrivers"
+                      if (Test-Path (Join-Path $distDir "plugins\sqldrivers")) {
+                          $sqliteDst = Join-Path $distDir "plugins\sqldrivers"
+                      }
+                      New-Item -ItemType Directory -Path $sqliteDst -Force | Out-Null
+                      Copy-Item -Path $sc -Destination $sqliteDst -Force
+                      $sqliteFound = $true
+                      break
+                  }
+              }
+              if (-not $sqliteFound) { Write-Host "    [WARN] 未找到 qsqlite 驱动，历史版本与数据库功能可能不可用" }
+          }
+
+          # 便携目录冒烟测试（使用便携目录内的 Qt 运行库）
+          Write-Host ">>> 便携目录冒烟测试"
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $env:PATH = "$distAbs;$env:PATH"
+          & $distExe --smoke-test (Join-Path "examples" "welcome.md")
+          if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] 便携目录冒烟测试失败（退出码 $LASTEXITCODE）"; exit 1 }
+          Write-Host "    [OK] 便携目录冒烟测试通过"
+
+          # ---------- 生成 zip ----------
+          Write-Host ">>> 生成便携压缩包"
+          New-Item -ItemType Directory -Path "releases\windows" -Force | Out-Null
+          $releaseAbs = (Resolve-Path "releases\windows").Path
+          $zipPath = Join-Path $releaseAbs "QingMo-$Version-win64.zip"
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          Compress-Archive -Path (Join-Path $distAbs "*") -DestinationPath $zipPath -Force
+          Write-Host "    [OK] 便携压缩包: $zipPath"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: QingMo-win64
+          path: releases/windows/QingMo-*-win64.zip
+
+  macos-intel:
+    name: macOS Intel (x86_64)
+    # GitHub 的 Intel runner 标签；若账号仍支持 macos-13 也可改用 macos-13
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Qt 5.15.2 (clang_64)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '5.15.2'
+          arch: 'clang_64'
+          cache: true
+
+      - name: Build, test and package
+        run: |
+          set -euo pipefail
+          QT_PREFIX="$(qmake -query QT_INSTALL_PREFIX)"
+          echo "QT_PREFIX=${QT_PREFIX}"
+          VERSION="$(sed -n 's/^project(QingMo VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt | head -1)"
+          [ -n "${VERSION}" ] || VERSION="0.1.0"
+          if [ ! -x "${QT_PREFIX}/bin/macdeployqt" ]; then
+              echo "❌ 未找到 ${QT_PREFIX}/bin/macdeployqt" >&2
+              exit 1
+          fi
+          echo ">>> QingMo ${VERSION} macOS x86_64 构建（Qt: $("${QT_PREFIX}/bin/qmake" -query QT_VERSION)，前缀: ${QT_PREFIX}）"
+
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_PREFIX_PATH="${QT_PREFIX}" \
+              -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=10.15 \
+              -DQINGMO_BUILD_TESTS=ON -DQINGMO_BUILD_BENCH=OFF
+          cmake --build build --parallel
+
+          ./build/test_core
+          QT_QPA_PLATFORM=offscreen ctest --test-dir build --output-on-failure
+
+          # ---------- Quick Look 生成器（旧式 .qlgenerator，未实机验证；失败不阻塞主流程） ----------
+          QL_READY=0
+          MIN_OS="${MACOSX_DEPLOYMENT_TARGET:-10.15}"
+          if bash -c '
+          set -euo pipefail
+          VERSION="$1"
+          MIN_OS="$2"
+          rm -rf dist/QingMoQuickLook.qlgenerator
+          mkdir -p dist/QingMoQuickLook.qlgenerator/Contents/MacOS
+          sed "s/@QINGMO_VERSION@/${VERSION}/g" \
+              packaging/macos/QuickLook/Info.plist.in \
+              > dist/QingMoQuickLook.qlgenerator/Contents/Info.plist
+          clang -bundle -fobjc-arc -O2 -Wall -Wextra \
+              -mmacosx-version-min="${MIN_OS}" \
+              -I third_party/md4c \
+              packaging/macos/QuickLook/QingMoQuickLook.m \
+              third_party/md4c/md4c.c \
+              third_party/md4c/md4c-html.c \
+              third_party/md4c/entity.c \
+              -framework Foundation -framework CoreFoundation -framework QuickLook \
+              -o dist/QingMoQuickLook.qlgenerator/Contents/MacOS/QingMoQuickLook
+          ' bash "${VERSION}" "${MIN_OS}"; then
+              QL_READY=1
+          else
+              echo "⚠️ Quick Look 生成器构建失败，跳过（旧式 .qlgenerator 仅支持 macOS 10.15~14，不影响主应用打包）"
+          fi
+
+          # ---------- 打包 dmg ----------
+          export PATH="${QT_PREFIX}/bin:${PATH}"
+          rm -rf dist/stage
+          cmake --install build --prefix dist/stage
+          if [ "${QL_READY}" = "1" ] && [ -d dist/QingMoQuickLook.qlgenerator ]; then
+              mkdir -p dist/stage/QingMo.app/Contents/Library/QuickLook
+              cp -R dist/QingMoQuickLook.qlgenerator dist/stage/QingMo.app/Contents/Library/QuickLook/
+          fi
+          # 可选：附带 Qt 标准对话框中文翻译（Qt 发行包提供时）
+          for tr_dir in "${QT_PREFIX}/translations" "${QT_PREFIX}/share/qt5/translations" "${QT_PREFIX}/share/qt/translations"; do
+              if [ -f "${tr_dir}/qtbase_zh_CN.qm" ]; then
+                  mkdir -p dist/stage/QingMo.app/Contents/Resources/translations
+                  cp -f "${tr_dir}/qtbase_zh_CN.qm" dist/stage/QingMo.app/Contents/Resources/translations/qtbase_zh_CN.qm
+                  break
+              fi
+          done
+          # 随包附带内置插件示例与许可文档（与 Linux/Windows 包一致）
+          if [ -d examples/plugins ]; then
+              mkdir -p dist/stage/QingMo.app/Contents/Resources/qingmo-plugins
+              for plugin_dir in examples/plugins/*/; do
+                  [ -d "${plugin_dir}" ] || continue
+                  cp -R "${plugin_dir}" "dist/stage/QingMo.app/Contents/Resources/qingmo-plugins/$(basename "${plugin_dir}")"
+              done
+          fi
+          for doc in README.md LICENSE THIRD_PARTY_NOTICES.md; do
+              if [ -f "${doc}" ]; then
+                  cp -f "${doc}" "dist/stage/QingMo.app/Contents/Resources/${doc}"
+              fi
+          done
+          macdeployqt dist/stage/QingMo.app -dmg -always-overwrite
+          DMG_FILE="QingMo-${VERSION}-macos-x86_64.dmg"
+          mv -f dist/stage/QingMo.dmg "${DMG_FILE}"
+          echo "✅ QingMo ${VERSION} macOS x86_64 已打包: ${DMG_FILE} ($(du -h "${DMG_FILE}" | cut -f1))"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: QingMo-macos-x86_64
+          path: QingMo-*-macos-x86_64.dmg
+
+  macos-arm64:
+    name: macOS Apple Silicon (arm64)
+    # GitHub 的 Apple Silicon runner 标签；若后续标签变化，可换用 macos-14 / macos-15 的 arm64 runner
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Qt 5 (Homebrew arm64)
+        # Qt 官方 5.15.2 macOS 二进制仅有 x86_64；Homebrew qt@5 提供 arm64 原生 bottle（当前 5.15.19）
+        run: |
+          brew install qt@5
+          QT_PREFIX="$(brew --prefix qt@5)"
+          echo "QT_PREFIX=$QT_PREFIX" >> "$GITHUB_ENV"
+          echo "$QT_PREFIX/bin" >> "$GITHUB_PATH"
+          "$QT_PREFIX/bin/qmake" -v
+
+      - name: Build, test and package
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^project(QingMo VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt | head -1)"
+          [ -n "${VERSION}" ] || VERSION="0.1.0"
+          if [ -z "${QT_PREFIX:-}" ] || [ ! -x "${QT_PREFIX}/bin/macdeployqt" ]; then
+              echo "❌ 未找到 QT_PREFIX 或 ${QT_PREFIX}/bin/macdeployqt" >&2
+              exit 1
+          fi
+          echo ">>> QingMo ${VERSION} macOS arm64 构建（Qt: $("${QT_PREFIX}/bin/qmake" -query QT_VERSION)，前缀: ${QT_PREFIX}）"
+
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_PREFIX_PATH="${QT_PREFIX}" \
+              -DCMAKE_OSX_ARCHITECTURES=arm64 \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+              -DQINGMO_BUILD_TESTS=ON -DQINGMO_BUILD_BENCH=OFF
+          cmake --build build --parallel
+
+          ./build/test_core
+          QT_QPA_PLATFORM=offscreen ctest --test-dir build --output-on-failure
+
+          # ---------- Quick Look 生成器（旧式 .qlgenerator，未实机验证；失败不阻塞主流程） ----------
+          QL_READY=0
+          MIN_OS="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
+          if bash -c '
+          set -euo pipefail
+          VERSION="$1"
+          MIN_OS="$2"
+          rm -rf dist/QingMoQuickLook.qlgenerator
+          mkdir -p dist/QingMoQuickLook.qlgenerator/Contents/MacOS
+          sed "s/@QINGMO_VERSION@/${VERSION}/g" \
+              packaging/macos/QuickLook/Info.plist.in \
+              > dist/QingMoQuickLook.qlgenerator/Contents/Info.plist
+          clang -bundle -fobjc-arc -O2 -Wall -Wextra \
+              -mmacosx-version-min="${MIN_OS}" \
+              -I third_party/md4c \
+              packaging/macos/QuickLook/QingMoQuickLook.m \
+              third_party/md4c/md4c.c \
+              third_party/md4c/md4c-html.c \
+              third_party/md4c/entity.c \
+              -framework Foundation -framework CoreFoundation -framework QuickLook \
+              -o dist/QingMoQuickLook.qlgenerator/Contents/MacOS/QingMoQuickLook
+          ' bash "${VERSION}" "${MIN_OS}"; then
+              QL_READY=1
+          else
+              echo "⚠️ Quick Look 生成器构建失败，跳过（旧式 .qlgenerator 仅支持 macOS 10.15~14，不影响主应用打包）"
+          fi
+
+          # ---------- 打包 dmg ----------
+          export PATH="${QT_PREFIX}/bin:${PATH}"
+          rm -rf dist/stage
+          cmake --install build --prefix dist/stage
+          if [ "${QL_READY}" = "1" ] && [ -d dist/QingMoQuickLook.qlgenerator ]; then
+              mkdir -p dist/stage/QingMo.app/Contents/Library/QuickLook
+              cp -R dist/QingMoQuickLook.qlgenerator dist/stage/QingMo.app/Contents/Library/QuickLook/
+          fi
+          # 可选：附带 Qt 标准对话框中文翻译（Qt 发行包提供时）
+          for tr_dir in "${QT_PREFIX}/translations" "${QT_PREFIX}/share/qt5/translations" "${QT_PREFIX}/share/qt/translations"; do
+              if [ -f "${tr_dir}/qtbase_zh_CN.qm" ]; then
+                  mkdir -p dist/stage/QingMo.app/Contents/Resources/translations
+                  cp -f "${tr_dir}/qtbase_zh_CN.qm" dist/stage/QingMo.app/Contents/Resources/translations/qtbase_zh_CN.qm
+                  break
+              fi
+          done
+          # 随包附带内置插件示例与许可文档（与 Linux/Windows 包一致）
+          if [ -d examples/plugins ]; then
+              mkdir -p dist/stage/QingMo.app/Contents/Resources/qingmo-plugins
+              for plugin_dir in examples/plugins/*/; do
+                  [ -d "${plugin_dir}" ] || continue
+                  cp -R "${plugin_dir}" "dist/stage/QingMo.app/Contents/Resources/qingmo-plugins/$(basename "${plugin_dir}")"
+              done
+          fi
+          for doc in README.md LICENSE THIRD_PARTY_NOTICES.md; do
+              if [ -f "${doc}" ]; then
+                  cp -f "${doc}" "dist/stage/QingMo.app/Contents/Resources/${doc}"
+              fi
+          done
+          macdeployqt dist/stage/QingMo.app -dmg -always-overwrite
+          DMG_FILE="QingMo-${VERSION}-macos-arm64.dmg"
+          mv -f dist/stage/QingMo.dmg "${DMG_FILE}"
+          echo "✅ QingMo ${VERSION} macOS arm64 已打包: ${DMG_FILE} ($(du -h "${DMG_FILE}" | cut -f1))"
+
+      - name: Upload macOS arm64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: QingMo-macos-arm64
+          path: QingMo-*-macos-arm64.dmg
+
+  freebsd-x64:
+    name: FreeBSD x64 (experimental)
+    # 实验性任务：未在 CI 上验证；失败不阻塞其他平台产物
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build on FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: '14.1'
+          run: |
+            pkg update -f || true
+            pkg install -y cmake ninja pkgconf qt5-qmake qt5-buildtools qt5-widgets qt5-concurrent qt5-network qt5-sql qt5-printsupport qt5-testlib
+            pkg install -y qt5-sqldrivers-sqlite3 || true
+            VERSION="$(sed -n 's/^project(QingMo VERSION \([0-9.]*\)).*/\1/p' CMakeLists.txt | head -1)"
+            [ -n "${VERSION}" ] || VERSION="0.1.0"
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DQINGMO_BUILD_TESTS=ON -DQINGMO_BUILD_BENCH=OFF
+            cmake --build build
+            ./build/test_core
+            tar -C build -czf "QingMo-${VERSION}-freebsd-x64.tar.gz" QingMo
+
+      - name: Upload FreeBSD artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: QingMo-freebsd-x64
+          path: QingMo-*-freebsd-x64.tar.gz
