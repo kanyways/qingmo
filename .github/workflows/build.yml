@@ -727,17 +727,13 @@ jobs:
           echo "$QT_PREFIX/bin" >> "$GITHUB_PATH"
           "$QT_PREFIX/bin/qmake" -v
 
-      - name: Build, test and package
+      - name: Build (macOS arm64)
+        timeout-minutes: 25
         run: |
           set -euo pipefail
           VERSION="$(sed -n 's/^project(QingMo VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt | head -1)"
           [ -n "${VERSION}" ] || VERSION="0.1.0"
-          if [ -z "${QT_PREFIX:-}" ] || [ ! -x "${QT_PREFIX}/bin/macdeployqt" ]; then
-              echo "❌ 未找到 QT_PREFIX 或 ${QT_PREFIX}/bin/macdeployqt" >&2
-              exit 1
-          fi
           echo ">>> QingMo ${VERSION} macOS arm64 构建（Qt: $("${QT_PREFIX}/bin/qmake" -query QT_VERSION)，前缀: ${QT_PREFIX}）"
-
           echo ">>> [$(date -u +%H:%M:%S)] cmake configure"
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_PREFIX_PATH="${QT_PREFIX}" \
@@ -746,6 +742,18 @@ jobs:
               -DQINGMO_BUILD_TESTS=ON -DQINGMO_BUILD_BENCH=OFF
           echo ">>> [$(date -u +%H:%M:%S)] cmake build"
           cmake --build build --parallel
+          echo ">>> [$(date -u +%H:%M:%S)] build done"
+
+      - name: Test, Quick Look and package (macOS arm64)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^project(QingMo VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt | head -1)"
+          [ -n "${VERSION}" ] || VERSION="0.1.0"
+          if [ -z "${QT_PREFIX:-}" ] || [ ! -x "${QT_PREFIX}/bin/macdeployqt" ]; then
+              echo "❌ 未找到 QT_PREFIX 或 ${QT_PREFIX}/bin/macdeployqt" >&2
+              exit 1
+          fi
           echo ">>> [$(date -u +%H:%M:%S)] test_core"
           ./build/test_core
           echo ">>> [$(date -u +%H:%M:%S)] ctest"
@@ -812,6 +820,7 @@ jobs:
           DMG_FILE="QingMo-${VERSION}-macos-arm64.dmg"
           mv -f dist/stage/QingMo.dmg "${DMG_FILE}"
           echo "✅ QingMo ${VERSION} macOS arm64 已打包: ${DMG_FILE} ($(du -h "${DMG_FILE}" | cut -f1))"
+
 
       - name: Upload macOS arm64 artifact
         uses: actions/upload-artifact@v4
