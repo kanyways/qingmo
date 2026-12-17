@@ -519,7 +519,8 @@ void TestSystem::keyIsolationAndEnvOverride()
     QTRY_VERIFY_WITH_TIMEOUT(spyB.count() >= 1, 3000);
     QTest::qWait(100);
     QCOMPARE(spyB.count(), 1);
-    QCOMPARE(spyA.at(0).at(0).toStringList(), QStringList{QStringLiteral("/tmp/only-a.md")});
+    QCOMPARE(spyA.at(0).at(0).toStringList(),
+             SingleInstance::normalizePaths({QStringLiteral("/tmp/only-a.md")}));
 
     // 环境变量覆盖默认隔离键
     const QString envKey = uniqueKey(QStringLiteral("env"));
@@ -538,7 +539,7 @@ void TestSystem::keyIsolationAndEnvOverride()
     }));
     QTRY_VERIFY_WITH_TIMEOUT(envSpy.count() >= 1, 3000);
     QCOMPARE(envSpy.at(0).at(0).toStringList(),
-             QStringList{QStringLiteral("/tmp/env-forward.md")});
+             SingleInstance::normalizePaths({QStringLiteral("/tmp/env-forward.md")}));
 
     // 显式 key 优先于环境变量
     SingleInstance explicitClient(keyA);
@@ -571,7 +572,7 @@ void TestSystem::oversizedMessageDropsConnection()
     }));
     QTRY_VERIFY_WITH_TIMEOUT(spy.count() >= 1, 3000);
     QCOMPARE(spy.at(0).at(0).toStringList(),
-             QStringList{QStringLiteral("/tmp/after-overflow.md")});
+             SingleInstance::normalizePaths({QStringLiteral("/tmp/after-overflow.md")}));
 }
 
 void TestSystem::linuxDesktopAndMimePackaging()
