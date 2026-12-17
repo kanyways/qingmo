@@ -223,4 +223,5 @@ CI 上传 `QingMo-freebsd-x64` artifacts（`QingMo-*-freebsd-x64.tar.gz`）。�
 | `freebsd-x64` | `vmactions/freebsd-vm`（实验性，`continue-on-error`） | FreeBSD x64 tar.gz | `QingMo-freebsd-x64` |
 
 - Linux x64 在容器内构建后会在宿主校验依赖与 GLIBC 符号版本，并执行便携包 offscreen 冒烟测试。
+- **GitHub Releases 自动发布**：`main` 分支（或 `refs/tags/*` tag）上全部必需平台构建成功后，`release` job 会汇总各平台 artifacts，自动创建或更新 `v<版本号>`（如 `v0.1.0`）Release 并上传 Linux tar.gz/deb、Windows zip、macOS dmgs 及可用时的 FreeBSD tar.gz；同版本重复发布会覆盖同名资产，版本升级请在 `CMakeLists.txt` 修改 `project(QingMo VERSION ...)`。
 - 除 Linux x64 已完成实机验证外，其余平台仅由 GitHub Actions 构建，尚未在对应实机验证，也未签名 / 公证。
