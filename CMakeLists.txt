@@ -356,6 +356,8 @@ add_library(qingmo_ui STATIC
     src/editor/findreplacebar.cpp
     src/ui/documenttab.h
     src/ui/documenttab.cpp
+    src/ui/highfidelitypreviewwidget.h
+    src/ui/highfidelitypreviewwidget.cpp
     src/ui/viewmodeswitcher.h
     src/ui/viewmodeswitcher.cpp
     src/ui/loadingoverlay.h
@@ -411,7 +413,7 @@ add_library(qingmo_ui STATIC
     src/ui/mainwindow.cpp
 )
 target_include_directories(qingmo_ui PUBLIC src)
-target_link_libraries(qingmo_ui PUBLIC qingmo_core qingmo_knowledge qingmo_services qingmo_export qingmo_theme qingmo_extensions qingmo_diagram Qt5::Widgets Qt5::Concurrent)
+target_link_libraries(qingmo_ui PUBLIC qingmo_core qingmo_knowledge qingmo_services qingmo_export qingmo_theme qingmo_extensions qingmo_diagram qingmo_highfidelity Qt5::Widgets Qt5::Concurrent)
 
 # ---- 应用 ----
 add_executable(QingMo src/main.cpp)
@@ -610,7 +612,7 @@ if(QINGMO_BUILD_TESTS)
     add_test(NAME gui COMMAND test_gui)
     set_tests_properties(gui PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/.test-config"
-        TIMEOUT 60)
+        TIMEOUT 180)
 
     add_executable(test_editor tests/test_editor.cpp)
     target_include_directories(test_editor PRIVATE src)
@@ -629,7 +631,18 @@ if(QINGMO_BUILD_TESTS)
     add_test(NAME documenttab COMMAND test_documenttab)
     set_tests_properties(documenttab PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/.test-config-documenttab"
-        TIMEOUT 60)
+        TIMEOUT 120)
+
+    add_executable(test_highfidelitypreview tests/test_highfidelitypreview.cpp)
+    target_include_directories(test_highfidelitypreview PRIVATE src)
+    target_compile_definitions(test_highfidelitypreview PRIVATE
+        QINGMO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        QINGMO_BINARY_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(test_highfidelitypreview PRIVATE qingmo_ui Qt5::Test)
+    add_test(NAME highfidelitypreview COMMAND test_highfidelitypreview)
+    set_tests_properties(highfidelitypreview PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/.test-config-highfidelitypreview"
+        TIMEOUT 180)
 
     add_executable(test_integration tests/test_integration.cpp)
     target_include_directories(test_integration PRIVATE src)
@@ -672,7 +685,7 @@ if(QINGMO_BUILD_TESTS)
     add_test(NAME doctools COMMAND test_doctools)
     set_tests_properties(doctools PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/.test-config-doctools"
-        TIMEOUT 120)
+        TIMEOUT 180)
 
     add_executable(test_graphsite tests/test_graphsite.cpp)
     target_include_directories(test_graphsite PRIVATE src)

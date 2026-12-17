@@ -249,6 +249,19 @@ bool isSafeLinkHref(const QString& href)
     return !hasUnsafeScriptScheme(href);
 }
 
+/** 仅放行三种内部嵌入图片协议（qingmo-diagram://、qingmo-math://、qingmo-view://），图片只能来自 embeddedImages 映射。 */
+bool isSafeEmbeddedResourceUrl(const QString& url)
+{
+    const QString trimmed = url.trimmed();
+    if (trimmed.isEmpty() || trimmed.contains(QChar::Null)) {
+        return false;
+    }
+    const QString n = normalizedUrlForSchemeCheck(trimmed);
+    return n.startsWith(QStringLiteral("qingmo-diagram://"))
+        || n.startsWith(QStringLiteral("qingmo-math://"))
+        || n.startsWith(QStringLiteral("qingmo-view://"));
+}
+
 struct ParsedAttribute {
     QString name;
     QString value;
@@ -605,9 +618,31 @@ QString HighFidelityHtmlRenderer::sanitizeHtml(const QString& html, QStringList*
             }
             noteBlocked(blocked, QStringLiteral("html:") + tagName);
             i = skipElementBlock(html, i, tagName);
+            if (tagName != QLatin1String("noscript") && tagName != QLatin1String("template")) {
+                // 不静默消失：对被拦截的嵌入/矢量内容给出明确占位提示
+                out += QStringLiteral("<span class=\"qingmo-blocked\">[已拦截不安全的嵌入内容]</span>");
+            }
             continue;
         }
         if (kDropTagOnly.contains(tagName)) {
+            if (!closing && tagName == QLatin1String("input")) {
+                // 任务列表复选框：安全转换为静态 Unicode 符号，不保留任何表单元素或事件。
+                const QVector<ParsedAttribute> attrs = parseTagAttributes(inner);
+                bool isCheckbox = false;
+                bool checked = false;
+                for (const ParsedAttribute& a : attrs) {
+                    if (a.name == QLatin1String("type") && a.value.compare(QLatin1String("checkbox"), Qt::CaseInsensitive) == 0) {
+                        isCheckbox = true;
+                    } else if (a.name == QLatin1String("checked")) {
+                        checked = !a.hasValue || a.value.compare(QLatin1String("false"), Qt::CaseInsensitive) != 0;
+                    }
+                }
+                if (isCheckbox) {
+                    out += checked ? QStringLiteral("<span class=\"qingmo-checkbox\">&#9745;</span>")
+                                   : QStringLiteral("<span class=\"qingmo-checkbox\">&#9744;</span>");
+                    continue;
+                }
+            }
             if (!closing) {
                 if (tagName == QLatin1String("link")) {
                     noteBlocked(blocked, QStringLiteral("html:link/external-css"));
@@ -656,7 +691,9 @@ QString HighFidelityHtmlRenderer::sanitizeHtml(const QString& html, QStringList*
                 }
             } else if (name == QLatin1String("src") || name == QLatin1String("data")
                        || name == QLatin1String("poster") || name == QLatin1String("background")) {
-                if (!isSafeRelativeResourcePath(value)) {
+                if (isSafeEmbeddedResourceUrl(value)) {
+                    // 内部图表/公式/预览图片：仅在渲染时从 embeddedImages 映射取图，不接受外部资源。
+                } else if (!isSafeRelativeResourcePath(value)) {
                     noteBlocked(blocked, QStringLiteral("html:remote-or-unsafe-resource"));
                     keep = false;
                 } else if (value.contains(QLatin1String(".svg"), Qt::CaseInsensitive)) {
@@ -886,6 +923,15 @@ public:
     bool isImageAvailable(const QString& src) const
     {
         if (!src.isEmpty()) {
+            const QString trimmed = src.trimmed();
+            if (isSafeEmbeddedResourceUrl(trimmed)) {
+                const QString key = QStringLiteral("embedded:") + trimmed;
+                if (images_.contains(key)) {
+                    return true;
+                }
+                const QImage image = options_.embeddedImages.value(trimmed);
+                return !image.isNull() && isWithinImageLimits(image.size(), options_);
+            }
             QString reason;
             const QString canonical = resolveSafeImagePath(src, QString(), &reason);
             if (!canonical.isEmpty() && images_.contains(canonical)) {
@@ -1202,8 +1248,9 @@ public:
     {
         const QImage image = loadImage(QString::fromUtf8(src ? src : ""),
                                        QString::fromUtf8(baseurl ? baseurl : ""));
-        sz.width = image.width();
-        sz.height = image.height();
+        const qreal dpr = image.devicePixelRatio() > 0.0 ? image.devicePixelRatio() : 1.0;
+        sz.width = qRound(image.width() / dpr);
+        sz.height = qRound(image.height() / dpr);
     }
 
     void draw_image(litehtml::uint_ptr hdc, const litehtml::background_layer& layer,
@@ -1680,6 +1727,33 @@ private:
 
     QImage loadImage(const QString& src, const QString& baseUrl)
     {
+        const QString embeddedSrc = src.trimmed();
+        if (isSafeEmbeddedResourceUrl(embeddedSrc)) {
+            const QString key = QStringLiteral("embedded:") + embeddedSrc;
+            if (images_.contains(key)) {
+                return images_.value(key);
+            }
+            if (rejectedKeys_.contains(key)) {
+                return QImage();
+            }
+            if (images_.size() >= options_.maxImages) {
+                rejectedKeys_.insert(key);
+                noteBlocked(blocked_, QStringLiteral("image:图片数量超限"));
+                return QImage();
+            }
+            const QImage image = options_.embeddedImages.value(embeddedSrc);
+            if (image.isNull() || !isWithinImageLimits(image.size(), options_)) {
+                rejectedKeys_.insert(key);
+                noteBlocked(blocked_, QStringLiteral("image:内部资源缺失或超限"));
+                return QImage();
+            }
+            images_.insert(key, image);
+            const qint64 imageBytes = static_cast<qint64>(image.width()) * image.height() * 4;
+            if (cacheBytes_ + imageBytes <= options_.maxImageCacheBytes) {
+                cacheBytes_ += imageBytes;
+            }
+            return image;
+        }
         QString reason;
         const QString canonical = resolveSafeImagePath(src, baseUrl, &reason);
         const QString cacheKey = canonical.isEmpty() ? QStringLiteral("reject:") + src : canonical;
@@ -1760,7 +1834,8 @@ void collectTreeInfo(const litehtml::element::ptr& el,
                      const HtmlContainer& container,
                      QVector<HighFidelityLink>& links,
                      QVector<HighFidelityAnchor>& anchors,
-                     QVector<HighFidelityImageInfo>& images)
+                     QVector<HighFidelityImageInfo>& images,
+                     const QRectF& nearestBlockRect = QRectF())
 {
     if (!el) {
         return;
@@ -1789,6 +1864,16 @@ void collectTreeInfo(const litehtml::element::ptr& el,
         }
     }
     const QRectF rect(pos.x, pos.y, pos.width, pos.height);
+    static const QSet<QString> kBlockAnchorTags = {
+        QStringLiteral("h1"), QStringLiteral("h2"), QStringLiteral("h3"), QStringLiteral("h4"),
+        QStringLiteral("h5"), QStringLiteral("h6"), QStringLiteral("p"), QStringLiteral("li"),
+        QStringLiteral("div"), QStringLiteral("section"), QStringLiteral("details"),
+        QStringLiteral("summary"), QStringLiteral("figure"), QStringLiteral("blockquote"),
+        QStringLiteral("td"), QStringLiteral("th"), QStringLiteral("dt"), QStringLiteral("dd")
+    };
+    const QRectF blockRect = (kBlockAnchorTags.contains(tag) && rect.width() > 0.0 && rect.height() > 0.0)
+        ? rect
+        : nearestBlockRect;
     if (tag == QLatin1String("a")) {
         const char* href = el->get_attr("href");
         if (href && *href) {
@@ -1816,9 +1901,23 @@ void collectTreeInfo(const litehtml::element::ptr& el,
         anchor.rect = rect;
         anchor.id = QString::fromUtf8(idAttr);
         anchors.append(anchor);
+    } else if (tag == QLatin1String("a")) {
+        // Markdown 标题锚点使用 <a name="slug">（与 TOC 的 href="#slug" 对应）。
+        const char* nameAttr = el->get_attr("name");
+        if (nameAttr && *nameAttr) {
+            HighFidelityAnchor anchor;
+            anchor.rect = rect;
+            const bool emptyRect = rect.width() <= 0.0 || rect.height() <= 0.0
+                || (qFuzzyIsNull(rect.top()) && blockRect.top() > 0.0);
+            if (emptyRect && blockRect.isValid() && !blockRect.isEmpty()) {
+                anchor.rect = blockRect;
+            }
+            anchor.id = QString::fromUtf8(nameAttr);
+            anchors.append(anchor);
+        }
     }
     for (const auto& child : el->children()) {
-        collectTreeInfo(child, container, links, anchors, images);
+        collectTreeInfo(child, container, links, anchors, images, blockRect);
     }
 }
 
@@ -1945,18 +2044,42 @@ HighFidelityRenderResult HighFidelityHtmlRenderer::renderHtml(const QString& htm
 
     QStringList blocked;
     const QString safeHtml = sanitizeHtml(html, &blocked);
-    QString userCss = defaultCss(options);
+    QString appCss = defaultCss(options);
     if (!options.extraCss.trimmed().isEmpty()) {
-        userCss += QLatin1Char('\n') + sanitizeCss(options.extraCss, &blocked) + QLatin1Char('\n');
+        appCss += QLatin1Char('\n') + sanitizeCss(options.extraCss, &blocked) + QLatin1Char('\n');
+    }
+    // 默认/主题/自定义 CSS 作为作者样式表注入到文档原有 <style> 之前：
+    // litehtml 的 user_styles 会无条件覆盖文档作者样式（无视优先级），导致 .hero h1 等选择器失效；
+    // 注入为作者样式后与文档 <style> 一起按 CSS 优先级与源码顺序层叠。
+    QString styledHtml = safeHtml;
+    if (!appCss.trimmed().isEmpty()) {
+        QString escapedCss = appCss;
+        escapedCss.replace(QStringLiteral("</style"), QStringLiteral("<\\/style"), Qt::CaseInsensitive);
+        const QString styleBlock = QStringLiteral("<style>") + escapedCss + QStringLiteral("</style>");
+        static const QRegularExpression headOpenRe(
+            QStringLiteral("<head\\b[^>]*>"), QRegularExpression::CaseInsensitiveOption);
+        const QRegularExpressionMatch headMatch = headOpenRe.match(styledHtml);
+        if (headMatch.hasMatch()) {
+            styledHtml.insert(headMatch.capturedEnd(), styleBlock);
+        } else {
+            static const QRegularExpression htmlOpenRe(
+                QStringLiteral("<html\\b[^>]*>"), QRegularExpression::CaseInsensitiveOption);
+            const QRegularExpressionMatch htmlMatch = htmlOpenRe.match(styledHtml);
+            if (htmlMatch.hasMatch()) {
+                styledHtml.insert(htmlMatch.capturedEnd(),
+                                  QStringLiteral("<head>") + styleBlock + QStringLiteral("</head>"));
+            } else {
+                styledHtml.prepend(styleBlock + QLatin1Char('\n'));
+            }
+        }
     }
 
     HtmlContainer container(options, &blocked);
     litehtml::document::ptr doc;
     try {
-        const std::string htmlUtf8 = safeHtml.toUtf8().toStdString();
-        const std::string cssUtf8 = userCss.toUtf8().toStdString();
+        const std::string htmlUtf8 = styledHtml.toUtf8().toStdString();
         const litehtml::estring htmlString(htmlUtf8, litehtml::encoding::utf_8, litehtml::confidence::certain);
-        doc = litehtml::document::createFromString(htmlString, &container, litehtml::master_css, cssUtf8);
+        doc = litehtml::document::createFromString(htmlString, &container, litehtml::master_css);
     } catch (const std::exception& ex) {
         result.error = QStringLiteral("HTML 解析失败：%1").arg(QString::fromUtf8(ex.what()));
         result.blockedResources = blocked;

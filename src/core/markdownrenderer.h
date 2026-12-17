@@ -18,6 +18,11 @@ struct RenderOptions {
     bool darkTheme = false;
     /** 为 true 时对 fenced code block 已知语言生成内联颜色 span；默认开启。 */
     bool syntaxHighlight = true;
+    /**
+     * 为 true 时跳过 rewriteHtmlForQt，保留 md4c 输出的原始 HTML（含 <style>/class/style 等完整属性），
+     * 供高保真渲染器（HighFidelityHtmlRenderer）安全清洗后消费；默认 false 保持 Qt 富文本降级行为。
+     */
+    bool preserveRawHtml = false;
 };
 
 /**

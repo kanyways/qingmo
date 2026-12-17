@@ -47,7 +47,8 @@
 
 ### Markdown 语法与渲染增强
 
-- 基础语法：GFM 表格、任务列表、删除线、自动链接、脚注、内嵌 HTML（`details` / `kbd` / `mark` 等样式化与 Qt 降级）、`==高亮==`；front matter 在预览与普通导出中隐藏（IR 保留元数据卡片）。
+- 基础语法：GFM 表格、任务列表、删除线、自动链接、脚注、内嵌 HTML（`details` / `kbd` / `mark` 等样式化与 Qt 降级；含 `<style>`、flex/grid、圆角阴影渐变、CSS 变量等复杂 HTML/CSS 时自动切换高保真静态渲染）、`==高亮==`；front matter 在预览与普通导出中隐藏（IR 保留元数据卡片）。
+- 高保真预览：复杂 HTML/CSS 自动切换 litehtml + QPainter 离线静态渲染（无脚本、不联网、不加载远程资源，本地图片仍受目录安全边界限制）；支持标题/列表/表格/代码块/引用/Callout/脚注/任务复选框（静态符号与源码回写）/链接与内部锚点/本地图片与 Mermaid 图表点击查看/数学公式渲染显示；`<details>` 为静态展示；渲染在后台线程执行，主题/自定义 CSS/外观字体/字号/页边距/窗口宽度变化自动重渲染并保持滚动比例；超过 256K 字符、渲染高度超限或失败时自动回退 `QTextDocument` 并在状态栏提示；滚动同步与大纲定位在高保真模式使用比例映射。
 - `[TOC]` 自动目录：生成 GitHub slug 锚点，预览点击滚动，导出保留。
 - Callout 提示块：`> [!NOTE]` / `TIP` / `IMPORTANT` / `WARNING` / `CAUTION`，支持自定义标题；预览与导出使用语义色卡片（嵌套或内含表格时降级）。
 - 图片尺寸语法：`![alt](path =300x200)`、`=300x`、`=x200`，在预览、查看器及 HTML / PDF / DOCX / EPUB 导出中生效并限制尺寸上限。
@@ -130,7 +131,7 @@
 
 主要限制见 [README.md](../README.md#已知限制)。使用中主要注意：
 
-- 预览基于 Qt `QTextDocument` 的 HTML 子集，复杂 CSS 与内嵌 HTML 采用近似或降级渲染；DOCX / EPUB 对 Callout 样式与代码高亮颜色支持有限。
+- 预览对纯 Markdown 仍使用 Qt `QTextDocument` 子集；复杂 HTML/CSS 自动切换 litehtml + QPainter 高保真静态渲染，超限或失败回退 `QTextDocument`。高保真模式不支持脚本、远程资源与表单交互，`<details>` 静态展开，暂不支持文本选择/复制与预览内查找高亮，滚动同步为比例映射；打印与 HTML / PDF / DOCX / EPUB 导出仍沿用原 `QTextDocument` / 主题管线（复杂 CSS 在导出中仍会近似或降级），DOCX / EPUB 对 Callout 样式与代码高亮颜色支持有限。
 - PDF 中文文本抽取可能出现康熙部首码位，视觉渲染正确但复制 / 搜索可能受影响。
 - IR 模式与思维导图、合并 / 拆分等工具对文档结构有范围限制（详见对应章节与设计文档）。
 - 同步与备份、在线模板集市未针对真实第三方服务 / 公网 HTTPS 做联网实测；非 Linux x64 平台未实机验证、未签名 / 公证。

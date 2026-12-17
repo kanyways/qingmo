@@ -2,6 +2,7 @@
 #pragma once
 
 #include <QColor>
+#include <QHash>
 #include <QImage>
 #include <QRectF>
 #include <QSizeF>
@@ -56,6 +57,11 @@ struct HighFidelityRenderOptions {
     qreal lineHeight = 1.6;
     /** 文档目录，本地图片只能位于该目录内；为空时禁止所有图片加载。 */
     QString baseDir;
+    /**
+     * 内部嵌入图片映射（key 为完整资源 URL，如 qingmo-diagram://<key>、qingmo-math://<key>、
+     * qingmo-view://...）。仅放行上述三种内部 scheme 且仅从此映射取图；其他协议/远程/SVG/data 仍被拒绝。
+     */
+    QHash<QString, QImage> embeddedImages;
     /** 追加在默认样式之后的额外 CSS（会经过安全检查）。 */
     QString extraCss;
     /** HTML 字符数上限，超过直接返回错误以便调用方降级。 */

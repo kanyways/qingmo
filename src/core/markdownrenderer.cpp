@@ -3335,7 +3335,9 @@ QString renderMarkdownInternal(const QString& markdown, const RenderOptions& opt
     html = converted;
 
     // 内嵌 HTML 样式映射/Qt 降级（同时完成 <del>/<strike> -> <s> 等标签转换）
-    html = rewriteHtmlForQt(html);
+    if (!options.preserveRawHtml) {
+        html = rewriteHtmlForQt(html);
+    }
 
     // 图片尺寸后缀：伪标题标记 → width/height 属性并恢复原 title
     html = applyImageSizeHtml(html);

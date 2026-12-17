@@ -119,6 +119,7 @@ private slots:
     void localImagesAndRejections();
     void scriptAndDangerousHtmlNeutralized();
     void extraCssInjection();
+    void authorCssOverridesDefault();
     void emptyAndErrorInputs();
     void largeInputPerformance();
     void demoScreenshots();
@@ -518,6 +519,23 @@ void TestHighFidelityRenderer::extraCssInjection()
     QVERIFY2(colorNear(result.image.pixelColor(80, 42), QColor(QStringLiteral("#123456")), 12),
              qPrintable(result.image.pixelColor(80, 42).name()));
     QVERIFY(result.blockedResources.contains(QStringLiteral("css:@import")));
+}
+
+void TestHighFidelityRenderer::authorCssOverridesDefault()
+{
+    HighFidelityRenderOptions opt = baseOptions(400);
+    const HighFidelityRenderResult result = HighFidelityHtmlRenderer::renderHtml(
+        QStringLiteral(
+            "<style>.hero { background-color: #000000; padding: 10px; } "
+            ".hero h1 { color: #ffffff; margin: 0; }</style>"
+            "<div class=\"hero\"><h1>XXXXXXXX</h1></div>"),
+        opt);
+    QVERIFY2(result.ok, qPrintable(result.error));
+    // 文档作者样式 .hero h1 的优先级高于内置默认 h1，白色标题应绘制在黑色背景上
+    const int white = countMatching(result.image, [](const QColor& c) {
+        return c.red() > 220 && c.green() > 220 && c.blue() > 220;
+    });
+    QVERIFY2(white > 50, qPrintable(QStringLiteral("white=%1").arg(white)));
 }
 
 void TestHighFidelityRenderer::emptyAndErrorInputs()

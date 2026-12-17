@@ -2,6 +2,7 @@
 #include "ui/imageviewer.h"
 #include "editor/codeeditor.h"
 #include "ui/documenttab.h"
+#include "ui/highfidelitypreviewwidget.h"
 
 #include <QAbstractAnimation>
 #include <QAction>
@@ -1768,6 +1769,11 @@ QWidget* ImageViewerDialog::resolveFocusTarget() const
     if (auto* tab = qobject_cast<DocumentTab*>(host)) {
         if (tab->editor() != nullptr && tab->editor()->isVisible()) {
             return tab->editor();
+        }
+        if (tab->currentPreviewBackend() == DocumentTab::PreviewBackend::HighFidelity
+            && tab->highFidelityPreviewWidget() != nullptr
+            && tab->highFidelityPreviewWidget()->isVisible()) {
+            return tab->highFidelityPreviewWidget();
         }
         if (tab->preview() != nullptr && tab->preview()->isVisible()) {
             return tab->preview();

@@ -130,7 +130,7 @@ ctest --test-dir build --output-on-failure
 
 ## 已知限制
 
-- **预览渲染**：预览基于 `QTextDocument` 的 HTML 子集，代码块圆角、引用竖条、Callout 卡片等通过共享主题结构后处理近似实现；复杂内嵌 HTML 会降级，DOCX / EPUB 会丢弃 Callout 样式与代码高亮颜色。
+- **预览渲染**：纯常见 Markdown 默认走 `QTextDocument` 兼容渲染；检测到复杂 HTML/CSS（`<style>`、`details`/`div`/`span`/`kbd`/`mark` 等标签、inline `style`/`class`、flex/grid、圆角/阴影/渐变、CSS 变量等）自动切换到 litehtml + QPainter 高保真静态渲染（离线、无脚本、不联网、不加载远程资源）。超过 256K 字符、渲染高度超限或渲染失败会自动回退 `QTextDocument` 并给出状态提示；高保真模式下 `<details>` 为静态展示，暂不支持文本选择与预览内查找高亮，滚动同步与大纲定位为比例映射，部分主题专属结构装饰（如胶囊标题、公文首行缩进）以主题 CSS 近似；打印与 HTML / PDF / DOCX / EPUB 导出仍走原 `QTextDocument` / 主题管线，复杂 CSS 在导出中仍会降级（DOCX / EPUB 还会丢弃 Callout 样式与代码高亮颜色）。
 - **PDF 中文复制**：视觉渲染正确，但 `pdftotext` 抽取中文可能得到康熙部首码位，复制 / 搜索受影响（Qt PDF 字体 ToUnicode 限制）。
 - **IR 模式**：支持 ≤ 64 KiB 与受支持顶层块；遇到 HTML 块、链接引用、分散脚注或含 `[TOC]` / Callout 的文档时回退分屏。
 - **Mermaid 图表**：支持 10 类图表的常用语法子集，部分图型为简化实现（如甘特图按天粒度、ER 图确定性分层、思维导图节点上限 300）。

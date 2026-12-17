@@ -9,9 +9,11 @@
 #include "editor/findreplacebar.h"
 #include "editor/markdownhighlighter.h"
 #include "knowledge/workspaceindex.h"
+#include "rendering/highfidelityhtmlrenderer.h"
 #include "rendering/mathrenderer.h"
 #include "services/filewatchservice.h"
 #include "themehtml.h"
+#include "ui/highfidelitypreviewwidget.h"
 #include "ui/imageviewer.h"
 #include "ui/irblockeditor.h"
 #include "ui/loadingoverlay.h"
@@ -43,6 +45,7 @@
 #include <QScopeGuard>
 #include <QSignalBlocker>
 #include <QSplitter>
+#include <QStackedLayout>
 #include <QTextBlock>
 #include <QTextBrowser>
 #include <QTextCharFormat>
@@ -70,6 +73,228 @@
 namespace qingmo {
 
 namespace {
+
+/** 剥离开头引用块（>）与列表标记前缀，供代码块检测识别容器内的围栏/缩进代码。 */
+QString stripMarkdownContainerPrefixes(const QString& rawLine)
+{
+    QString line = rawLine;
+    for (int guard = 0; guard < 8; ++guard) {
+        int i = 0;
+        while (i < line.size() && line.at(i) == QLatin1Char(' ')) {
+            ++i;
+        }
+        if (i < line.size() && line.at(i) == QLatin1Char('>')) {
+            line = line.mid(i + 1);
+            if (line.startsWith(QLatin1Char(' '))) {
+                line.remove(0, 1);
+            }
+            continue;
+        }
+        if (i <= 3 && i < line.size()) {
+            int markerEnd = -1;
+            if (line.at(i) == QLatin1Char('-') || line.at(i) == QLatin1Char('+')
+                || line.at(i) == QLatin1Char('*')) {
+                markerEnd = i + 1;
+            } else if (line.at(i).isDigit()) {
+                int d = i;
+                while (d < line.size() && line.at(d).isDigit()) {
+                    ++d;
+                }
+                if (d < line.size() && (line.at(d) == QLatin1Char('.') || line.at(d) == QLatin1Char(')'))) {
+                    markerEnd = d + 1;
+                }
+            }
+            if (markerEnd > 0 && markerEnd < line.size()
+                && (line.at(markerEnd) == QLatin1Char(' ') || line.at(markerEnd) == QLatin1Char('\t'))) {
+                int contentStart = markerEnd;
+                while (contentStart < line.size()
+                       && (line.at(contentStart) == QLatin1Char(' ') || line.at(contentStart) == QLatin1Char('\t'))) {
+                    ++contentStart;
+                }
+                line = line.mid(contentStart);
+                continue;
+            }
+        }
+        break;
+    }
+    return line;
+}
+
+/**
+ * 高保真自动判定：移除围栏代码块、缩进代码块与行内代码，避免文档中作为示例展示的 HTML/CSS 误触发切换。
+ * 保留换行结构供后续正则匹配。
+ */
+QString stripMarkdownCodeForDetection(const QString& markdown)
+{
+    QString out;
+    out.reserve(markdown.size());
+    bool inFence = false;
+    QChar fenceChar;
+    int fenceTicks = 0;
+    const QStringList lines = markdown.split(QLatin1Char('\n'));
+    for (const QString& rawLine : lines) {
+        const QString line = stripMarkdownContainerPrefixes(rawLine);
+        const QString trimmed = line.trimmed();
+        if (!inFence) {
+            int ticks = 0;
+            while (ticks < trimmed.size()
+                   && (trimmed.at(ticks) == QLatin1Char('`') || trimmed.at(ticks) == QLatin1Char('~'))) {
+                ++ticks;
+            }
+            if (ticks >= 3) {
+                inFence = true;
+                fenceChar = trimmed.at(0);
+                fenceTicks = ticks;
+                out += QLatin1Char('\n');
+                continue;
+            }
+            if (line.startsWith(QStringLiteral("    ")) || line.startsWith(QLatin1Char('\t'))) {
+                out += QLatin1Char('\n');
+                continue;
+            }
+            // 去除行内代码 span 后再追加
+            int pos = 0;
+            bool inInline = false;
+            QString cleaned;
+            while (pos < line.size()) {
+                if (line.at(pos) == QLatin1Char('`')) {
+                    inInline = !inInline;
+                    ++pos;
+                    while (pos < line.size() && line.at(pos) == QLatin1Char('`')) {
+                        ++pos;
+                    }
+                    continue;
+                }
+                if (!inInline) {
+                    cleaned += line.at(pos);
+                }
+                ++pos;
+            }
+            out += cleaned;
+            out += QLatin1Char('\n');
+        } else {
+            int count = 0;
+            while (count < trimmed.size() && trimmed.at(count) == fenceChar) {
+                ++count;
+            }
+            if (count >= fenceTicks && count == trimmed.size()) {
+                inFence = false;
+            }
+            out += QLatin1Char('\n');
+        }
+    }
+    return out;
+}
+
+/** 检测复杂 HTML 标签 / 内联样式属性 / 复杂 CSS 特性（用于自动切换高保真后端）。 */
+bool containsComplexHtmlOrCss(const QString& markdown, const QString& extraCss)
+{
+    static const QRegularExpression complexTagRe(
+        QStringLiteral("<\\s*(?:style|details|summary|div|span|section|figure|figcaption|dl|dt|dd|"
+                       "kbd|mark|sub|sup|svg|canvas|article|header|footer|nav|aside|main|abbr|center)\\b"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression inlineAttrRe(
+        QStringLiteral("<[A-Za-z][^>]*\\b(?:style|class)\\s*="), QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression complexCssRe(
+        QStringLiteral("(?:display\\s*:\\s*(?:inline-)?(?:flex|grid)\\b|"
+                       "position\\s*:|border-radius\\s*:|box-shadow\\s*:|text-shadow\\s*:|"
+                       "(?:linear|radial|conic)-gradient\\s*\\(|transform\\s*:|opacity\\s*:|"
+                       "var\\s*\\(\\s*--|calc\\s*\\(|@media\\b|@keyframes\\b|@font-face\\b|"
+                       "::?(?:before|after)\\b|:(?:hover|focus|active|nth-child|not)\\s*\\()"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QString probe = stripMarkdownCodeForDetection(markdown);
+    if (complexTagRe.match(probe).hasMatch() || inlineAttrRe.match(probe).hasMatch()) {
+        return true;
+    }
+    return !extraCss.trimmed().isEmpty() && complexCssRe.match(extraCss).hasMatch();
+}
+
+/** 从 processDiagrams/processMath 的 QUrl 资源表构造渲染器内部嵌入图片映射（key 为完整 URL 文本）。 */
+QHash<QString, QImage> embeddedImagesFromResources(const QHash<QUrl, QImage>& resources)
+{
+    QHash<QString, QImage> embedded;
+    embedded.reserve(resources.size());
+    for (auto it = resources.constBegin(); it != resources.constEnd(); ++it) {
+        const QString key = it.key().toString();
+        if (!key.isEmpty() && !it.value().isNull()) {
+            embedded.insert(key, it.value());
+        }
+    }
+    return embedded;
+}
+/** 高保真路径：把任务复选框锚点染成正文色并去掉下划线（Qt 主题结构转换跳过后补充）。 */
+QString styleTaskAnchorsForHighFidelity(const QString& htmlIn, const Theme& theme)
+{
+    if (!htmlIn.contains(QStringLiteral("qingmo-task://"))) {
+        return htmlIn;
+    }
+    static const QRegularExpression taskAnchorRe(
+        QStringLiteral("<a href=\"(qingmo-task://[0-9]+)\" style=\"text-decoration:none;\">"));
+    const QString taskColor = theme.previewText.isValid() ? theme.previewText.name()
+                                                           : theme.accent.name();
+    QString out;
+    out.reserve(htmlIn.size() + 128);
+    int last = 0;
+    QRegularExpressionMatchIterator it = taskAnchorRe.globalMatch(htmlIn);
+    while (it.hasNext()) {
+        const QRegularExpressionMatch m = it.next();
+        out += htmlIn.mid(last, m.capturedStart() - last);
+        out += QStringLiteral("<a href=\"%1\" style=\"text-decoration:none; color:%2;\">")
+                   .arg(m.captured(1), taskColor);
+        last = m.capturedEnd();
+    }
+    out += htmlIn.mid(last);
+    return out;
+}
+
+/** 由主题 / 外观设置 / 宽度 / 嵌入图片构造高保真渲染选项。 */
+HighFidelityRenderOptions buildHighFidelityOptions(const Theme& theme, const AppearanceSettings& appearance,
+                                                   int fontPt, int pageMargin, const QString& baseDir,
+                                                   int width, int viewportHeight, qreal scale,
+                                                   const QHash<QString, QImage>& embedded,
+                                                   const QString& extraCss)
+{
+    HighFidelityRenderOptions opt;
+    opt.width = qBound(32, width, 20000);
+    opt.viewportHeight = qMax(1, viewportHeight);
+    opt.scale = qBound<qreal>(0.5, scale, 3.0);
+    opt.dark = theme.dark;
+    opt.background = theme.previewBg;
+    opt.foreground = theme.previewText;
+    opt.headingColor = theme.previewHeading;
+    opt.mutedColor = theme.previewMuted;
+    opt.linkColor = theme.effectiveLinkColor();
+    opt.codeBackground = theme.previewCodeBg;
+    opt.codeForeground = theme.mdCode.isValid() ? theme.mdCode
+                                                 : (theme.previewCodeBlockText.isValid()
+                                                        ? theme.previewCodeBlockText
+                                                        : theme.previewText);
+    opt.borderColor = theme.previewBorder;
+    opt.accentColor = theme.accent;
+    QString family;
+    if (!appearance.fontFamily.trimmed().isEmpty()) {
+        family = QStringLiteral("\"%1\"").arg(appearance.fontFamily.trimmed());
+    } else {
+        const QString body = themeBodyFontFamily(theme);
+        if (!body.trimmed().isEmpty()) {
+            family = QStringLiteral("\"%1\"").arg(body.trimmed());
+        }
+    }
+    if (!family.isEmpty()) {
+        opt.fontFamily = family
+            + QStringLiteral(", \"Noto Sans CJK SC\", \"Noto Sans SC\", \"Source Han Sans SC\", "
+                             "\"Microsoft YaHei\", \"PingFang SC\", \"WenQuanYi Micro Hei\", "
+                             "\"DejaVu Sans\", sans-serif");
+    }
+    opt.fontSizePx = qBound(8, qRound(fontPt * 96.0 / 72.0), 200);
+    opt.lineHeight = appearance.lineHeight > 0.0 ? appearance.lineHeight : 1.6;
+    opt.baseDir = baseDir;
+    opt.embeddedImages = embedded;
+    opt.extraCss = extraCss;
+    opt.maxHtmlChars = 4 * 1024 * 1024;
+    opt.maxHeight = 16384;
+    return opt;
+}
 
 /** 加载遮罩说明里的可读文件大小（B / KB / MB）。 */
 QString formatLoadSize(qint64 bytes)
@@ -1756,6 +1981,9 @@ DocumentTab::DocumentTab(QWidget* parent)
     qRegisterMetaType<LoadStage>("LoadStage");
     qRegisterMetaType<LoadStage>("DocumentTab::LoadStage");
     qRegisterMetaType<LoadStage>("qingmo::DocumentTab::LoadStage");
+    qRegisterMetaType<PreviewBackend>("PreviewBackend");
+    qRegisterMetaType<PreviewBackend>("DocumentTab::PreviewBackend");
+    qRegisterMetaType<PreviewBackend>("qingmo::DocumentTab::PreviewBackend");
     loadPool_ = new QThreadPool(this);
     loadPool_->setMaxThreadCount(1);
     previewPrepPool_ = new QThreadPool(this);
@@ -1893,6 +2121,8 @@ DocumentTab::DocumentTab(QWidget* parent)
             &DocumentTab::onEditorScrollValueChanged);
     connect(preview_->verticalScrollBar(), &QScrollBar::valueChanged, this,
             &DocumentTab::onPreviewScrollValueChanged);
+    connect(hfPreview_->verticalScrollBar(), &QScrollBar::valueChanged, this,
+            &DocumentTab::onPreviewScrollValueChanged);
     scrollSyncSettleTimer_.setSingleShot(true);
     scrollSyncSettleTimer_.setInterval(30);
     connect(&scrollSyncSettleTimer_, &QTimer::timeout, this,
@@ -1914,6 +2144,7 @@ DocumentTab::DocumentTab(QWidget* parent)
     };
     armPostBuildSettleOnRangeChange(editor_->verticalScrollBar());
     armPostBuildSettleOnRangeChange(preview_->verticalScrollBar());
+    armPostBuildSettleOnRangeChange(hfPreview_->verticalScrollBar());
     lastEditorScrollValue_ = editor_->verticalScrollBar()->value();
     lastPreviewScrollValue_ = preview_->verticalScrollBar()->value();
 
@@ -1945,7 +2176,13 @@ void DocumentTab::buildUi()
     connect(findBar_, &FindReplaceBar::statusMessage, this, &DocumentTab::statusMessage);
     connect(findBar_, &FindReplaceBar::closed, this, [this]() { editor_->setFocus(); });
 
-    PreviewBrowser* previewBrowser = new PreviewBrowser(splitter_);
+    previewContainer_ = new QWidget(splitter_);
+    previewStack_ = new QStackedLayout(previewContainer_);
+    previewStack_->setContentsMargins(0, 0, 0, 0);
+    previewStack_->setSpacing(0);
+    previewStack_->setStackingMode(QStackedLayout::StackAll);
+
+    PreviewBrowser* previewBrowser = new PreviewBrowser(previewContainer_);
     preview_ = previewBrowser;
     preview_->setFrameShape(QFrame::NoFrame);
     preview_->setOpenLinks(false);
@@ -1965,6 +2202,25 @@ void DocumentTab::buildUi()
     preview_->document()->setDocumentMargin(previewPageMargin());
     preview_->viewport()->installEventFilter(this);
     preview_->viewport()->setMouseTracking(true);
+
+    hfPreview_ = new HighFidelityPreviewWidget(previewContainer_);
+    hfPreview_->hide();
+    previewStack_->addWidget(preview_);
+    previewStack_->addWidget(hfPreview_);
+    previewStack_->setCurrentWidget(preview_);
+    connect(hfPreview_, &HighFidelityPreviewWidget::linkActivated, this, &DocumentTab::onAnchorClicked);
+    connect(hfPreview_, &HighFidelityPreviewWidget::viewportResized, this, [this]() {
+        QTimer::singleShot(0, this, [this]() { handlePreviewViewportResized(); });
+    });
+    connect(hfPreview_, &HighFidelityPreviewWidget::imageActivated, this, [this](const QString& src) {
+        if (src.startsWith(QStringLiteral("qingmo-diagram://"))) {
+            openDiagramViewer(src.mid(int(qstrlen("qingmo-diagram://"))));
+        } else if (src.startsWith(QStringLiteral("qingmo-math://"))) {
+            return;
+        } else {
+            openLocalImageViewer(src);
+        }
+    });
     previewBrowser->setIrClickHandler([this](const QPoint& pos) {
         if (!irMode_ || hasActiveIrEdit()) {
             return;
@@ -1994,12 +2250,14 @@ void DocumentTab::buildUi()
     irEditor_->setTheme(theme_);
 
     splitter_->addWidget(editorSide_);
-    splitter_->addWidget(preview_);
+    splitter_->addWidget(previewContainer_);
     splitter_->setStretchFactor(0, 1);
     splitter_->setStretchFactor(1, 1);
     // 窄窗口（640px 最小宽度 + 侧栏）下防止任一分栏被挤到不可读的宽度
     editorSide_->setMinimumWidth(150);
     preview_->setMinimumWidth(150);
+    previewContainer_->setMinimumWidth(150);
+    hfPreview_->setMinimumWidth(150);
     splitter_->setSizes({600, 600});
 
     // 整页加载遮罩覆盖源码 + 预览；预览区进度遮罩只覆盖预览且不抢焦点
@@ -2020,7 +2278,7 @@ void DocumentTab::buildUi()
         }
     });
 
-    previewLoadingOverlay_ = new LoadingOverlay(preview_);
+    previewLoadingOverlay_ = new LoadingOverlay(previewContainer_);
     previewLoadingOverlay_->setObjectName(QStringLiteral("PreviewLoadingOverlay"));
     previewLoadingOverlay_->setPresentation(LoadingOverlay::Presentation::PreviewPill);
     previewLoadingOverlay_->setFocusOnShow(false);
@@ -2037,11 +2295,220 @@ DocumentTab::~DocumentTab()
     if (previewPrepCancel_) {
         previewPrepCancel_->store(true);
     }
+    if (hfRenderCancel_) {
+        hfRenderCancel_->store(true);
+    }
     if (loadPool_) {
         loadPool_->clear();
     }
     if (previewPrepPool_) {
         previewPrepPool_->clear();
+    }
+}
+
+bool DocumentTab::shouldUseHighFidelityPreview(const QString& markdown, const QString& extraCss)
+{
+    if (markdown.trimmed().isEmpty() || markdown.size() > kHighFidelityMaxChars) {
+        return false;
+    }
+    return containsComplexHtmlOrCss(markdown, extraCss);
+}
+
+QString DocumentTab::highFidelityExtraCss() const
+{
+    const AppearanceSettings ap = appearance_.normalized();
+    QString css = theme_.previewCss(previewFontPt_);
+    // 外观字体/行距需排在主题 previewCss 之后覆盖主题硬编码的字体族
+    if (!ap.fontFamily.trimmed().isEmpty()) {
+        QString family = ap.fontFamily.trimmed();
+        family.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
+        family.replace(QLatin1Char('"'), QStringLiteral("\\\""));
+        css += QStringLiteral("\nbody, p, li, td, th, h1, h2, h3, h4, h5, h6 { font-family: \"%1\"; }\n")
+                   .arg(family);
+    }
+    if (ap.lineHeight > 0.0) {
+        css += QStringLiteral("\nbody, p, li, td, th { line-height: %1; }\n")
+                   .arg(QString::number(ap.lineHeight, 'f', 2));
+    }
+    css += QStringLiteral("\nbody { padding: %1px; }\n").arg(previewPageMargin());
+    css += QStringLiteral(
+        ".footnotes { color: var(--qingmo-muted); font-size: 0.9em; }\n"
+        ".task-list-item { list-style-type: none; }\n"
+        ".callout-fallback { border-left: 4px solid var(--qingmo-accent); padding-left: 10px; }\n");
+    const QString custom = ap.customCss;
+    if (!custom.trimmed().isEmpty()) {
+        css += QLatin1Char('\n') + custom + QLatin1Char('\n');
+    }
+    return css;
+}
+
+int DocumentTab::highFidelityRenderWidth() const
+{
+    int width = 0;
+    if (hfPreview_ && hfPreview_->isVisible() && hfPreview_->width() > 60) {
+        width = hfPreview_->width();
+    } else if (previewContainer_ && previewContainer_->width() > 60) {
+        width = previewContainer_->width();
+    } else if (preview_ && preview_->viewport()->width() > 60) {
+        width = preview_->viewport()->width();
+    }
+    if (width <= 0) {
+        width = 760;
+    }
+    const int extent = hfPreview_ ? hfPreview_->verticalScrollBar()->sizeHint().width() : 12;
+    width = qMax(160, width - qMax(8, extent));
+    if (theme_.previewMaxColumns > 0) {
+        const qreal emPx = previewFontPt_ * (96.0 / 72.0);
+        const int maxWidth = qRound(theme_.previewMaxColumns * emPx) + 2 * previewPageMargin();
+        width = qMin(width, qMax(240, maxWidth));
+    }
+    return qBound(160, width, 4000);
+}
+
+void DocumentTab::scheduleHighFidelityWidthRefreshIfNeeded()
+{
+    if (irMode_ || hiddenByUser_ || !previewActive() || previewTimer_.isActive()
+        || hfRenderInFlight_ || currentPreviewBackend_ != PreviewBackend::HighFidelity) {
+        return;
+    }
+    if (qAbs(highFidelityRenderWidth() - hfLastRenderWidth_) > 16.0) {
+        previewTimer_.start();
+    }
+}
+
+QString DocumentTab::highFidelityContentKey(const QString& markdown) const
+{
+    const QString source = markdown + QStringLiteral("|") + theme_.id + QLatin1Char('|')
+        + (theme_.dark ? QStringLiteral("d") : QStringLiteral("l")) + QLatin1Char('|')
+        + theme_.previewBg.name() + QLatin1Char('|') + theme_.previewText.name() + QLatin1Char('|')
+        + QString::number(previewFontPt_) + QLatin1Char('|') + QString::number(previewPageMargin())
+        + QLatin1Char('|') + QString::number(highFidelityRenderWidth()) + QLatin1Char('|')
+        + appearance_.normalized().fontFamily + QLatin1Char('|')
+        + QString::number(appearance_.normalized().lineHeight, 'g', 6) + QLatin1Char('|')
+        + appearance_.normalized().customCss;
+    return QString::fromLatin1(
+        QCryptographicHash::hash(source.toUtf8(), QCryptographicHash::Sha1).toHex());
+}
+
+QScrollBar* DocumentTab::activePreviewScrollBar() const
+{
+    if (currentPreviewBackend_ == PreviewBackend::HighFidelity && hfPreview_) {
+        return hfPreview_->verticalScrollBar();
+    }
+    return preview_ ? preview_->verticalScrollBar() : nullptr;
+}
+
+bool DocumentTab::previewSurfaceVisible() const
+{
+    if (previewContainer_) {
+        return previewContainer_->isVisible();
+    }
+    return preview_ && preview_->isVisible();
+}
+
+void DocumentTab::cancelHighFidelityRender()
+{
+    ++hfRenderEpoch_;
+    if (hfRenderCancel_) {
+        hfRenderCancel_->store(true);
+        hfRenderCancel_.reset();
+    }
+    hfRenderInFlight_ = false;
+    hfPendingIncremental_ = false;
+    hfPendingLoadOwned_ = false;
+    hfPillShown_ = false;
+    hfFallbackHtml_.clear();
+    hfFallbackAllowedPaths_.clear();
+    hfFallbackResources_.clear();
+}
+
+void DocumentTab::showQTextDocumentBackend()
+{
+    const bool hfHadFocus = hfPreview_ && hfPreview_->hasFocus();
+    if (hfPreview_) {
+        hfPreview_->hide();
+        hfPreview_->clearResult();
+    }
+    if (previewStack_ && preview_) {
+        previewStack_->setCurrentWidget(preview_);
+    }
+    if (preview_) {
+        preview_->show();
+        preview_->setFocusPolicy(Qt::StrongFocus);
+        preview_->setAttribute(Qt::WA_TransparentForMouseEvents, false);
+        if (hfHadFocus) {
+            preview_->setFocus(Qt::OtherFocusReason);
+        }
+    }
+    if (currentPreviewBackend_ != PreviewBackend::QTextDocument) {
+        currentPreviewBackend_ = PreviewBackend::QTextDocument;
+        emit previewBackendChanged(currentPreviewBackend_);
+    }
+}
+
+void DocumentTab::setHighFidelityPreviewEnabled(bool enabled)
+{
+    if (highFidelityEnabled_ == enabled) {
+        return;
+    }
+    highFidelityEnabled_ = enabled;
+    hfFallbackKey_.clear();
+    if (irMode_) {
+        return;
+    }
+    if (editor_ && !editor_->document()->isEmpty() && previewActive()) {
+        cancelIncrementalBuild();
+        refreshPreview(false);
+    }
+}
+
+void DocumentTab::applyHighFidelityRenderSuccess(const HighFidelityRenderResult& result, double scrollRatio)
+{
+    if (!result.ok || result.image.isNull() || !hfPreview_ || irMode_) {
+        return;
+    }
+    hfLastError_.clear();
+    const QColor bg = theme_.previewBg.isValid()
+        ? theme_.previewBg
+        : QColor(theme_.dark ? QStringLiteral("#0E1014") : QStringLiteral("#FFFFFF"));
+    hfPreview_->setBackgroundColor(bg);
+    hfPreview_->setRenderResult(result);
+    const bool previewHadFocus = preview_ && preview_->hasFocus();
+    if (preview_) {
+        // QStackedLayout::StackAll 下保持原 QTextBrowser 可见以兼容既有查询，高保真控件位于上层；
+        // 下层仅作布局/测试兼容占位，禁用其焦点与鼠标命中，避免 Tab 落到被遮挡控件。
+        preview_->show();
+        preview_->setFocusPolicy(Qt::NoFocus);
+        preview_->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    }
+    hfPreview_->show();
+    if (previewStack_) {
+        previewStack_->setCurrentWidget(hfPreview_);
+    }
+    hfPreview_->raise();
+    {
+        BoolGuard guard(scrollSyncing_, true);
+        hfPreview_->setScrollRatio(scrollRatio);
+        lastPreviewScrollValue_ = hfPreview_->scrollValue();
+    }
+    if (previewHadFocus) {
+        hfPreview_->setFocus(Qt::OtherFocusReason);
+    }
+    if (previewLoadingOverlay_) {
+        previewLoadingOverlay_->raise();
+    }
+    if (currentPreviewBackend_ != PreviewBackend::HighFidelity) {
+        currentPreviewBackend_ = PreviewBackend::HighFidelity;
+        emit previewBackendChanged(currentPreviewBackend_);
+    }
+    clearPreviewLinkHover();
+    previewPlaceholder_ = false;
+    previewPaused_ = false;
+    previewDirty_ = false;
+    previewStyledTheme_ = hfRenderTheme_;
+    invalidateScrollSyncAnchors();
+    if (pendingHeading_.active) {
+        QTimer::singleShot(0, this, [this]() { applyPendingPreviewScroll(); });
     }
 }
 
@@ -2082,6 +2549,9 @@ void DocumentTab::setTheme(const Theme& theme, bool refreshPreviewNow)
     pal.setColor(QPalette::Highlight, theme_.previewCodeBg);
     pal.setColor(QPalette::HighlightedText, theme_.previewText);
     preview_->setPalette(pal);
+    if (hfPreview_ && theme_.previewBg.isValid()) {
+        hfPreview_->setBackgroundColor(theme_.previewBg);
+    }
     updateIrEditorAppearance();
     if (irMode_) {
         if (!refreshPreviewNow) {
@@ -2123,6 +2593,10 @@ void DocumentTab::setTheme(const Theme& theme, bool refreshPreviewNow)
 
     if (!refreshPreviewNow) {
         // 后台标签页：只更新界面调色，预览与高亮在切到该标签时再处理，避免切换主题卡顿
+        if (hfRenderInFlight_ && !loadPreviewBuildActive_ && !loadInFlight_) {
+            // 取消后台标签在途高保真渲染；渲染结果记录 hfRenderTheme_ 旧主题，显示时由 pending 逻辑重建
+            cancelIncrementalBuild();
+        }
         previewThemeDirty_ = true;
         update();
         return;
@@ -2131,6 +2605,7 @@ void DocumentTab::setTheme(const Theme& theme, bool refreshPreviewNow)
     previewThemeDirty_ = false;
     if (!previewPlaceholder_ && !previewPaused_
         && !previewHasMath_
+        && currentPreviewBackend_ == PreviewBackend::QTextDocument
         && appearance_.isDefault()
         && preview_->document()->characterCount() <= kRecolorMaxChars
         && (previewStyledTheme_.id != theme_.id || previewStyledTheme_.previewBg != theme_.previewBg)) {
@@ -2189,6 +2664,7 @@ void DocumentTab::applyPendingThemeUpdates()
     }
     if (!previewPlaceholder_ && !previewPaused_
         && !previewHasMath_
+        && currentPreviewBackend_ == PreviewBackend::QTextDocument
         && appearance_.isDefault()
         && preview_->document()->characterCount() <= kRecolorMaxChars
         && (previewStyledTheme_.id != theme_.id || previewStyledTheme_.previewBg != theme_.previewBg)) {
@@ -2705,7 +3181,10 @@ void DocumentTab::applyThemeDocumentColumn(QTextDocument* doc)
 qreal DocumentTab::diagramMaxWidth() const
 {
     qreal available = 900.0;
-    if (preview_ && preview_->isVisible() && preview_->viewport()->width() > 80) {
+    if (currentPreviewBackend_ == PreviewBackend::HighFidelity && hfPreview_ && hfPreview_->isVisible()
+        && hfPreview_->width() > 80) {
+        available = hfPreview_->width() - 60.0;
+    } else if (preview_ && preview_->isVisible() && preview_->viewport()->width() > 80) {
         available = preview_->viewport()->width() - 60.0;
     }
     if (theme_.previewMaxColumns > 0) {
@@ -2729,6 +3208,7 @@ void DocumentTab::handlePreviewViewportResized()
             }
         });
     }
+    scheduleHighFidelityWidthRefreshIfNeeded();
     if ((diagramMaxWidthUsed_ > 0.0 || mathMaxWidthUsed_ > 0.0) && preview_->isVisible()
         && !previewTimer_.isActive()) {
         const qreal desired = diagramMaxWidth();
@@ -2889,6 +3369,13 @@ void DocumentTab::showEvent(QShowEvent* event)
             return;
         }
     }
+    if (hfDeferredHidden_) {
+        hfDeferredHidden_ = false;
+        if (previewActive() && !loadingInProgress_ && editor_ && !editor_->document()->isEmpty()
+            && !(loadInFlight_ && loadSourceCommitted_)) {
+            refreshPreview(false);
+        }
+    }
     if (previewDeferredHidden_) {
         previewDeferredHidden_ = false;
         if (loadInFlight_ && loadSourceCommitted_) {
@@ -2922,6 +3409,19 @@ void DocumentTab::hideEvent(QHideEvent* event)
         // 已装入文档的后台标签：暂停真实分块，激活时从当前位置继续
         buildTimer_.stop();
         buildPausedHidden_ = true;
+    }
+    if (hfRenderInFlight_ && !loadPreviewBuildActive_ && !loadInFlight_) {
+        // 高保真渲染进行中隐藏标签：取消本次渲染并延后到激活时重新刷新
+        cancelHighFidelityRender();
+        if (previewLoadingOverlay_ && previewLoadingOverlay_->isActive()) {
+            previewLoadingOverlay_->hideNow();
+        }
+        if (previewRenderingActive_) {
+            previewRenderingActive_ = false;
+            emit previewRenderingChanged(false);
+        }
+        previewDirty_ = true;
+        hfDeferredHidden_ = true;
     }
     QWidget::hideEvent(event);
 }
@@ -3011,12 +3511,14 @@ void DocumentTab::applyPreviewVisible(bool visible)
         invalidateScrollSyncAnchors();
         if (previewOnly_) {
             // 全预览模式下预览始终保持可见；隐藏状态仅记录，退出全预览时生效
-            if (preview_) {
-                preview_->setVisible(true);
+            if (previewContainer_) {
+                previewContainer_->setVisible(true);
             }
             return;
         }
-        if (preview_) {
+        if (previewContainer_) {
+            previewContainer_->setVisible(false);
+        } else if (preview_) {
             preview_->setVisible(false);
         }
         previewDirty_ = true;
@@ -3027,7 +3529,9 @@ void DocumentTab::applyPreviewVisible(bool visible)
 
     previewVisible_ = true;
     invalidateScrollSyncAnchors();
-    if (preview_) {
+    if (previewContainer_) {
+        previewContainer_->setVisible(true);
+    } else if (preview_) {
         preview_->setVisible(true);
     }
     if (previewOnly_) {
@@ -3051,7 +3555,7 @@ void DocumentTab::applyPreviewOnly(bool only)
     if (previewOnly_ == only) {
         return;
     }
-    if (preview_ && preview_->isVisible()) {
+    if (preview_ && previewSurfaceVisible()) {
         // 进入/离开全预览都会改变预览视口宽度，先记录当前滚动比例
         savePreviewScrollRatioForModes();
     }
@@ -3061,7 +3565,9 @@ void DocumentTab::applyPreviewOnly(bool only)
         if (editorSide_) {
             editorSide_->setVisible(true);
         }
-        if (preview_) {
+        if (previewContainer_) {
+            previewContainer_->setVisible(previewVisible_);
+        } else if (preview_) {
             preview_->setVisible(previewVisible_);
         }
         if (!previewVisible_) {
@@ -3078,13 +3584,15 @@ void DocumentTab::applyPreviewOnly(bool only)
         return;
     }
 
-    const bool previewWasHidden = preview_ && !preview_->isVisible();
+    const bool previewWasHidden = !previewSurfaceVisible();
     previewOnly_ = true;
     invalidateScrollSyncAnchors();
     if (editorSide_) {
         editorSide_->setVisible(false);
     }
-    if (preview_) {
+    if (previewContainer_) {
+        previewContainer_->setVisible(true);
+    } else if (preview_) {
         preview_->setVisible(true);
     }
     if (previewWasHidden && previewRestoreRatio_ >= 0.0) {
@@ -3225,10 +3733,13 @@ void DocumentTab::notifyViewModeChanged()
 
 void DocumentTab::savePreviewScrollRatioForModes()
 {
-    if (!preview_ || !preview_->verticalScrollBar() || !preview_->isVisible()) {
+    if (!preview_ || !previewSurfaceVisible()) {
         return;
     }
-    QScrollBar* bar = preview_->verticalScrollBar();
+    QScrollBar* bar = activePreviewScrollBar();
+    if (!bar) {
+        return;
+    }
     if (bar->maximum() > 0) {
         previewRestoreRatio_ = qBound(0.0, static_cast<double>(bar->value()) / bar->maximum(), 1.0);
     } else if (!previewPlaceholder_ && preview_->document() && !preview_->document()->isEmpty()) {
@@ -3243,10 +3754,10 @@ void DocumentTab::applyPendingPreviewRatioIfAny()
     }
     const double ratio = qBound(0.0, pendingPreviewRestoreRatio_, 1.0);
     pendingPreviewRestoreRatio_ = -1.0;
-    if (!preview_ || !preview_->verticalScrollBar()) {
+    QScrollBar* bar = activePreviewScrollBar();
+    if (!bar) {
         return;
     }
-    QScrollBar* bar = preview_->verticalScrollBar();
     if (bar->maximum() <= 0) {
         return;
     }
@@ -3254,10 +3765,10 @@ void DocumentTab::applyPendingPreviewRatioIfAny()
     ++previewScrollEpoch_;
     const quint64 restoreEpoch = previewScrollEpoch_;
     QTimer::singleShot(0, this, [this, ratio, restoreEpoch]() {
-        if (previewScrollEpoch_ != restoreEpoch || !preview_) {
+        if (previewScrollEpoch_ != restoreEpoch) {
             return;
         }
-        QScrollBar* s = preview_->verticalScrollBar();
+        QScrollBar* s = activePreviewScrollBar();
         if (s && s->maximum() > 0) {
             setScrollBarValueProgrammatic(s, qRound(ratio * s->maximum()));
         }
@@ -3266,10 +3777,10 @@ void DocumentTab::applyPendingPreviewRatioIfAny()
 
 void DocumentTab::applyPendingLayoutRestore()
 {
-    if (pendingLayoutRestoreRatio_ < 0.0 || !preview_ || !preview_->isVisible()) {
+    if (pendingLayoutRestoreRatio_ < 0.0 || !previewSurfaceVisible()) {
         return;
     }
-    QScrollBar* bar = preview_->verticalScrollBar();
+    QScrollBar* bar = activePreviewScrollBar();
     if (!bar || bar->maximum() <= 0) {
         return;
     }
@@ -3278,7 +3789,7 @@ void DocumentTab::applyPendingLayoutRestore()
 
 void DocumentTab::restorePreviewRatioAfterLayout(double ratio)
 {
-    if (ratio < 0.0 || !preview_ || !preview_->isVisible()) {
+    if (ratio < 0.0 || !previewSurfaceVisible()) {
         return;
     }
     pendingLayoutRestoreRatio_ = qBound(0.0, ratio, 1.0);
@@ -3309,6 +3820,31 @@ void DocumentTab::scrollPreviewToHeading(int headingIndex, int level, const QStr
 void DocumentTab::applyPendingPreviewScroll()
 {
     if (!pendingHeading_.active || buildDoc_ || previewPlaceholder_ || previewPaused_) {
+        return;
+    }
+    if (currentPreviewBackend_ == PreviewBackend::HighFidelity && hfPreview_) {
+        if (!hfPreview_->hasRenderResult()) {
+            // 高保真结果尚未就绪：保留待定位标题，渲染成功后由回调再次应用，避免误用旧 QText 文档清空请求
+            return;
+        }
+        pendingHeading_.active = false;
+        const QVector<Heading> headings = headingCacheValid_ ? headingCache_
+                                                             : extractHeadings(editor_->toPlainText());
+        const int headingCount = qMax(1, headings.size());
+        const int idx = qBound(0, pendingHeading_.index, headingCount - 1);
+        const int sourceBlocks = qMax(1, editor_->blockCount());
+        int sourceLine = 0;
+        if (!headings.isEmpty()) {
+            sourceLine = qBound(0, headings.at(qMin(idx, headings.size() - 1)).line, sourceBlocks - 1);
+        }
+        const qreal ratio = static_cast<qreal>(sourceLine) / qMax(1, sourceBlocks - 1);
+        const int target = qRound(ratio * hfPreview_->scrollMaximum());
+        {
+            BoolGuard guard(scrollSyncing_, true);
+            hfPreview_->scrollToPosition(target);
+            lastPreviewScrollValue_ = hfPreview_->scrollValue();
+        }
+        ++previewScrollEpoch_;
         return;
     }
     QTextDocument* doc = preview_->document();
@@ -3419,6 +3955,8 @@ void DocumentTab::updateLargeFilePolicy(bool freshDocument)
 
 void DocumentTab::showPreviewPausedNotice()
 {
+    cancelHighFidelityRender();
+    showQTextDocumentBackend();
     clearPreviewLinkHover();
     previewPaused_ = true;
     previewPlaceholder_ = true;
@@ -3442,6 +3980,8 @@ void DocumentTab::showPreviewPausedNotice()
 
 void DocumentTab::showPreviewRenderingNotice()
 {
+    cancelHighFidelityRender();
+    showQTextDocumentBackend();
     clearPreviewLinkHover();
     previewPlaceholder_ = true;
     previewStyledTheme_ = theme_;
@@ -3682,9 +4222,9 @@ void DocumentTab::updatePreviewInternal(bool manual)
     cancelIncrementalBuild();
 
     // 保留预览滚动位置（按比例）；模式切换恢复优先使用隐藏前记录的比例
-    const QScrollBar* sb = preview_->verticalScrollBar();
-    const int oldValue = sb->value();
-    const int oldMax = sb->maximum();
+    const QScrollBar* sb = activePreviewScrollBar();
+    const int oldValue = sb ? sb->value() : 0;
+    const int oldMax = sb ? sb->maximum() : 0;
     double ratio = oldMax > 0 ? static_cast<double>(oldValue) / oldMax : 0.0;
     if (pendingPreviewRestoreRatio_ >= 0.0) {
         ratio = qBound(0.0, pendingPreviewRestoreRatio_, 1.0);
@@ -3692,6 +4232,125 @@ void DocumentTab::updatePreviewInternal(bool manual)
     }
 
     const QString text = editor_->toPlainText();
+    const bool useHf = highFidelityEnabled_ && shouldUseHighFidelityPreview(text, appearance_.customCss)
+        && highFidelityContentKey(text) != hfFallbackKey_;
+    if (!useHf) {
+        applyQTextPreviewSync(text, manual, ratio);
+        return;
+    }
+    if (hiddenByUser_) {
+        // 后台/隐藏标签：不启动高保真渲染，激活时再按要求刷新
+        previewDirty_ = true;
+        hfDeferredHidden_ = true;
+        return;
+    }
+
+    // 复用 Markdown→HTML 入口；高保真后端保留 md4c 原始 HTML 输出（跳过 Qt 降级重写），
+    // 由主题 CSS + 默认 CSS 渲染，并最终经 HighFidelityHtmlRenderer::sanitizeHtml 安全清洗。
+    const QString renderSource = preprocessEmbeds(text);
+    QHash<QUrl, QImage> resources;
+    QSet<QString> allowedImagePaths;
+    RenderOptions renderOptions;
+    renderOptions.linkTaskCheckboxes = true;
+    renderOptions.darkTheme = theme_.dark;
+    renderOptions.preserveRawHtml = true;
+    QString html = renderMarkdownToHtml(renderSource, renderOptions);
+    html = sanitizePreviewImages(html, &allowedImagePaths);
+    const QString textColor = theme_.previewText.isValid() ? theme_.previewText.name()
+                                                           : QStringLiteral("#1F2328");
+    html = wrapLocalImagesInHtml(html, textColor);
+    html = styleTaskAnchorsForHighFidelity(html, theme_);
+    html = processMath(processDiagrams(html, &resources), &resources);
+
+    const QHash<QString, QImage> embedded = embeddedImagesFromResources(resources);
+    const qreal scale = hfPreview_ ? qBound<qreal>(1.0, hfPreview_->devicePixelRatioF(), 2.0) : 1.0;
+    const int renderWidth = highFidelityRenderWidth();
+    const int viewportHeight = hfPreview_ ? qMax(200, hfPreview_->viewport()->height()) : 800;
+    const HighFidelityRenderOptions options = buildHighFidelityOptions(
+        theme_, appearance_, previewFontPt_, previewPageMargin(), baseDirectory(), renderWidth,
+        viewportHeight, scale, embedded, highFidelityExtraCss());
+
+    hfPendingScrollRatio_ = ratio;
+    hfPendingManual_ = manual;
+    hfPendingLoadOwned_ = false;
+    hfPendingIncremental_ = false;
+    hfPendingPreserveRatio_ = false;
+    hfPendingFallbackKey_ = highFidelityContentKey(text);
+    hfLastRenderWidth_ = options.width;
+    hfRenderTheme_ = theme_;
+    hfRenderInFlight_ = true;
+    const quint64 epoch = ++hfRenderEpoch_;
+    const std::shared_ptr<std::atomic_bool> token = std::make_shared<std::atomic_bool>(false);
+    hfRenderCancel_ = token;
+
+    previewRenderingActive_ = true;
+    if (previewLoadingOverlay_) {
+        previewLoadingOverlay_->showIndeterminate(QStringLiteral("正在渲染高保真预览…"),
+                                                  QStringLiteral("正在排版并绘制高保真预览"));
+    }
+    emit previewRenderingChanged(true);
+
+    auto* watcher = new QFutureWatcher<HighFidelityRenderResult>(this);
+    connect(watcher, &QFutureWatcher<HighFidelityRenderResult>::finished, this,
+            [this, watcher, epoch, token]() {
+                const HighFidelityRenderResult result = watcher->result();
+                watcher->deleteLater();
+                if (epoch != hfRenderEpoch_ || !hfRenderInFlight_ || (token && token->load())) {
+                    return;
+                }
+                hfRenderInFlight_ = false;
+                hfRenderCancel_.reset();
+                if (result.ok && !result.image.isNull()) {
+                    applyHighFidelityRenderSuccess(result, hfPendingScrollRatio_);
+                    const bool wasRendering = previewRenderingActive_;
+                    if (wasRendering) {
+                        previewRenderingActive_ = false;
+                        emit previewRenderingChanged(false);
+                    }
+                    if (previewLoadingOverlay_ && previewLoadingOverlay_->isActive()) {
+                        previewLoadingOverlay_->showCompleted(QStringLiteral("预览已就绪"),
+                                                              QStringLiteral("高保真预览渲染完成"));
+                    }
+                    if (hfPendingManual_) {
+                        emit statusMessage(QStringLiteral("预览已刷新"));
+                    }
+                    hfPendingManual_ = false;
+                    scheduleHighFidelityWidthRefreshIfNeeded();
+                } else {
+                    const QString error = result.error.isEmpty() ? QStringLiteral("高保真渲染失败")
+                                                                 : result.error;
+                    hfLastError_ = error;
+                    hfFallbackKey_ = hfPendingFallbackKey_;
+                    emit statusMessage(QStringLiteral("高保真预览不可用，已回退兼容渲染：%1").arg(error));
+                    const double fallbackRatio = hfPendingScrollRatio_;
+                    applyQTextPreviewSync(editor_ ? editor_->toPlainText() : QString(), false,
+                                          fallbackRatio);
+                    if (previewRenderingActive_) {
+                        previewRenderingActive_ = false;
+                        emit previewRenderingChanged(false);
+                    }
+                    if (previewLoadingOverlay_ && previewLoadingOverlay_->isActive()) {
+                        previewLoadingOverlay_->showCompleted(QStringLiteral("预览已就绪"),
+                                                              QStringLiteral("已回退兼容渲染"));
+                    }
+                    hfPendingManual_ = false;
+                }
+            });
+    QThreadPool* pool = previewPrepPool_ ? previewPrepPool_ : QThreadPool::globalInstance();
+    watcher->setFuture(QtConcurrent::run(pool, [html, options, token]() {
+        if (token && token->load()) {
+            HighFidelityRenderResult canceled;
+            canceled.error = QStringLiteral("已取消");
+            return canceled;
+        }
+        return HighFidelityHtmlRenderer::renderHtml(html, options);
+    }));
+}
+
+void DocumentTab::applyQTextPreviewSync(const QString& text, bool manual, double scrollRatio)
+{
+    cancelHighFidelityRender();
+    showQTextDocumentBackend();
     const QString renderSource = preprocessEmbeds(text);
     QHash<QUrl, QImage> resources;
     QSet<QString> allowedImagePaths;
@@ -3727,22 +4386,24 @@ void DocumentTab::updatePreviewInternal(bool manual)
         applyThemeDocumentFormatting(doc);
         doc->setBaseUrl(QUrl::fromLocalFile(baseDir + QLatin1Char('/')));
         previewPlaceholder_ = false;
+        previewPaused_ = false;
+        previewDirty_ = false;
         previewStyledTheme_ = theme_;
         invalidateScrollSyncAnchors();
 
         QScrollBar* newSb = preview_->verticalScrollBar();
-        newSb->setValue(static_cast<int>(ratio * newSb->maximum()));
+        newSb->setValue(static_cast<int>(scrollRatio * newSb->maximum()));
         lastPreviewScrollValue_ = newSb->value();
     }
     // 布局延迟一帧后再次校正（若期间用户滚动或同步已改变位置，则不覆盖）
     const quint64 restoreEpoch = previewScrollEpoch_;
-    QTimer::singleShot(0, this, [this, ratio, restoreEpoch]() {
-        if (previewScrollEpoch_ != restoreEpoch) {
+    QTimer::singleShot(0, this, [this, scrollRatio, restoreEpoch]() {
+        if (previewScrollEpoch_ != restoreEpoch || currentPreviewBackend_ != PreviewBackend::QTextDocument) {
             return;
         }
-        QScrollBar* s = preview_->verticalScrollBar();
+        QScrollBar* s = preview_ ? preview_->verticalScrollBar() : nullptr;
         if (s && s->maximum() > 0) {
-            setScrollBarValueProgrammatic(s, static_cast<int>(ratio * s->maximum()));
+            setScrollBarValueProgrammatic(s, static_cast<int>(scrollRatio * s->maximum()));
         }
     });
 
@@ -3770,28 +4431,42 @@ void DocumentTab::startIncrementalPreview(bool manual)
         return;
     }
 
+    const QString text = (loadMode && loadTextFromMeta_ && !meta_.text.isEmpty())
+                             ? meta_.text
+                             : editor_->toPlainText();
+    const QString renderSource = preprocessEmbeds(text);
+    const bool wantHighFidelity = highFidelityEnabled_
+        && shouldUseHighFidelityPreview(text, appearance_.customCss)
+        && highFidelityContentKey(text) != hfFallbackKey_;
+    if (wantHighFidelity && hiddenByUser_ && !loadMode) {
+        // 后台/隐藏标签：不启动高保真渲染，激活时再按要求刷新
+        previewDirty_ = true;
+        hfDeferredHidden_ = true;
+        return;
+    }
+    buildHighFidelity_ = wantHighFidelity;
+    buildHighFidelityKey_ = highFidelityContentKey(text);
+
     previewPaused_ = false;
     previewTimer_.stop();
     // 首次打开（当前是占位提示）时先显示渲染中提示；编辑已有内容时保留旧预览直到新文档完成
     if (previewPlaceholder_) {
         showPreviewRenderingNotice();
+        buildHighFidelity_ = wantHighFidelity;
     }
 
     // 非加载路径：预览区胶囊先进入不确定准备态；加载路径由主遮罩覆盖到交棒时再显示胶囊
     previewRenderingActive_ = true;
     if (!loadOverlayActive_ && previewLoadingOverlay_) {
         // 没有主遮罩覆盖准备阶段时（例如 64K–128K 字符文档），仍显示预览胶囊真实进度
-        previewLoadingOverlay_->showIndeterminate(QStringLiteral("正在准备预览…"),
-                                                  QStringLiteral("正在解析 Markdown 并生成预览内容"));
+        previewLoadingOverlay_->showIndeterminate(
+            wantHighFidelity ? QStringLiteral("正在准备高保真预览…") : QStringLiteral("正在准备预览…"),
+            wantHighFidelity ? QStringLiteral("正在解析 Markdown 并准备高保真渲染")
+                             : QStringLiteral("正在解析 Markdown 并生成预览内容"));
     }
     emit previewRenderingChanged(true);
 
-    const QString text = (loadMode && loadTextFromMeta_ && !meta_.text.isEmpty())
-                             ? meta_.text
-                             : editor_->toPlainText();
-    const QString renderSource = preprocessEmbeds(text);
-
-    const QScrollBar* sb = preview_->verticalScrollBar();
+    const QScrollBar* sb = activePreviewScrollBar();
     double scrollRatio = (sb && sb->maximum() > 0)
                              ? static_cast<double>(sb->value()) / sb->maximum()
                              : 0.0;
@@ -3820,6 +4495,7 @@ void DocumentTab::startIncrementalPreview(bool manual)
     RenderOptions renderOptions;
     renderOptions.linkTaskCheckboxes = true;
     renderOptions.darkTheme = themeCopy.dark;
+    renderOptions.preserveRawHtml = wantHighFidelity;
 
     auto* watcher = new QFutureWatcher<PreviewPrepResult>(this);
     connect(watcher, &QFutureWatcher<PreviewPrepResult>::finished, this,
@@ -3834,7 +4510,7 @@ void DocumentTab::startIncrementalPreview(bool manual)
     QThreadPool* prepPool = previewPrepPool_ ? previewPrepPool_ : QThreadPool::globalInstance();
     watcher->setFuture(QtConcurrent::run(
         prepPool,
-        [renderSource, renderOptions, themeCopy, fontPt, baseDir, token]() {
+        [renderSource, renderOptions, themeCopy, fontPt, baseDir, token, wantHighFidelity]() {
             PreviewPrepResult result;
             if (token && token->load()) {
                 return result;
@@ -3843,7 +4519,9 @@ void DocumentTab::startIncrementalPreview(bool manual)
             if (token && token->load()) {
                 return PreviewPrepResult();
             }
-            html = applyThemeHtmlStructure(html, themeCopy, fontPt);
+            if (!wantHighFidelity) {
+                html = applyThemeHtmlStructure(html, themeCopy, fontPt);
+            }
             QSet<QString> allowed;
             const QString mutedColor = themeCopy.previewMuted.isValid()
                 ? themeCopy.previewMuted.name()
@@ -3853,6 +4531,9 @@ void DocumentTab::startIncrementalPreview(bool manual)
                 ? themeCopy.previewText.name()
                 : QStringLiteral("#1F2328");
             html = wrapLocalImagesInHtml(html, textColor);
+            if (wantHighFidelity) {
+                html = styleTaskAnchorsForHighFidelity(html, themeCopy);
+            }
             result.html = html;
             result.allowedImagePaths = allowed;
             return result;
@@ -3871,18 +4552,6 @@ void DocumentTab::onPreviewPrepared(quint64 epoch, const QString& htmlIn,
 
     QHash<QUrl, QImage> resources;
     QString html = processMath(processDiagrams(htmlIn, &resources), &resources);
-    buildChunks_ = splitHtmlTopLevel(html, kPreviewChunkChars);
-    buildChunkIndex_ = 0;
-
-    const QString baseDir = baseDirectory();
-    buildDoc_ = new PreviewDocument(baseDir, allowedImagePaths, this);
-    buildDoc_->setUndoRedoEnabled(false);
-    buildDoc_->setDocumentMargin(previewPageMargin());
-    buildDoc_->setDefaultStyleSheet(previewStyleSheet());
-    buildDoc_->setBaseUrl(QUrl::fromLocalFile(baseDir + QLatin1Char('/')));
-    for (auto it = resources.constBegin(); it != resources.constEnd(); ++it) {
-        buildDoc_->addResource(QTextDocument::ImageResource, it.key(), it.value());
-    }
 
     if (loadPrep && loadInFlight_ && !loadHandoffDone_) {
         // 真实准备完成：交棒预览胶囊，主遮罩在此之后才淡出隐藏
@@ -3896,6 +4565,40 @@ void DocumentTab::onPreviewPrepared(quint64 epoch, const QString& htmlIn,
     } else if (loadPrep) {
         // 已收尾/过期的加载准备结果：不再交棒或重复发完成信号
         pendingLoadPreviewPrep_ = false;
+    }
+
+    if (hiddenByUser_ && !loadPrep) {
+        // 后台标签在准备阶段被隐藏：不继续启动高保真渲染/分块构建，显示时再刷新
+        buildHighFidelity_ = false;
+        if (previewLoadingOverlay_ && previewLoadingOverlay_->isActive()) {
+            previewLoadingOverlay_->hideNow();
+        }
+        if (previewRenderingActive_) {
+            previewRenderingActive_ = false;
+            emit previewRenderingChanged(false);
+        }
+        previewDirty_ = true;
+        hfDeferredHidden_ = true;
+        return;
+    }
+
+    if (buildHighFidelity_) {
+        buildHighFidelity_ = false;
+        startHighFidelityIncremental(html, resources, allowedImagePaths);
+        return;
+    }
+
+    buildChunks_ = splitHtmlTopLevel(html, kPreviewChunkChars);
+    buildChunkIndex_ = 0;
+
+    const QString baseDir = baseDirectory();
+    buildDoc_ = new PreviewDocument(baseDir, allowedImagePaths, this);
+    buildDoc_->setUndoRedoEnabled(false);
+    buildDoc_->setDocumentMargin(previewPageMargin());
+    buildDoc_->setDefaultStyleSheet(previewStyleSheet());
+    buildDoc_->setBaseUrl(QUrl::fromLocalFile(baseDir + QLatin1Char('/')));
+    for (auto it = resources.constBegin(); it != resources.constEnd(); ++it) {
+        buildDoc_->addResource(QTextDocument::ImageResource, it.key(), it.value());
     }
 
     if (buildChunks_.isEmpty()) {
@@ -3914,6 +4617,186 @@ void DocumentTab::onPreviewPrepared(quint64 epoch, const QString& htmlIn,
     }
     emit previewProgressChanged(0, 0, totalChunks);
     emit statusMessage(QStringLiteral("正在渲染预览…"));
+    if (hiddenByUser_) {
+        buildPausedHidden_ = true;
+        return;
+    }
+    buildTimer_.start();
+}
+
+void DocumentTab::startHighFidelityIncremental(const QString& html,
+                                               const QHash<QUrl, QImage>& resources,
+                                               const QSet<QString>& allowedImagePaths)
+{
+    hfFallbackHtml_ = html;
+    hfFallbackAllowedPaths_ = allowedImagePaths;
+    hfFallbackResources_ = resources;
+    hfPendingScrollRatio_ = buildScrollRatio_;
+    hfPendingPreserveRatio_ = buildPreserveRatio_;
+    hfPendingManual_ = buildManual_;
+    hfPendingLoadOwned_ = loadPreviewBuildActive_;
+    hfPendingIncremental_ = true;
+    hfPendingFallbackKey_ = buildHighFidelityKey_;
+    buildPreserveRatio_ = false;
+
+    if (!previewPrepCancel_) {
+        previewPrepCancel_ = std::make_shared<std::atomic_bool>(false);
+    }
+    const std::shared_ptr<std::atomic_bool> token = previewPrepCancel_;
+    hfRenderCancel_ = token;
+    hfRenderInFlight_ = true;
+    const quint64 epoch = ++hfRenderEpoch_;
+
+    const QHash<QString, QImage> embedded = embeddedImagesFromResources(resources);
+    const qreal scale = hfPreview_ ? qBound<qreal>(1.0, hfPreview_->devicePixelRatioF(), 2.0) : 1.0;
+    const int renderWidth = highFidelityRenderWidth();
+    const int viewportHeight = hfPreview_ ? qMax(200, hfPreview_->viewport()->height()) : 800;
+    const HighFidelityRenderOptions options = buildHighFidelityOptions(
+        theme_, appearance_, previewFontPt_, previewPageMargin(), baseDirectory(), renderWidth,
+        viewportHeight, scale, embedded, highFidelityExtraCss());
+    hfLastRenderWidth_ = options.width;
+    hfRenderTheme_ = theme_;
+
+    if (previewLoadingOverlay_ && !hiddenByUser_) {
+        previewLoadingOverlay_->showIndeterminate(QStringLiteral("正在渲染高保真预览…"),
+                                                  QStringLiteral("正在排版并绘制高保真预览"));
+    }
+    emit statusMessage(QStringLiteral("正在渲染高保真预览…"));
+
+    auto* watcher = new QFutureWatcher<HighFidelityRenderResult>(this);
+    connect(watcher, &QFutureWatcher<HighFidelityRenderResult>::finished, this,
+            [this, watcher, epoch, token]() {
+                const HighFidelityRenderResult result = watcher->result();
+                watcher->deleteLater();
+                if (epoch != hfRenderEpoch_ || !hfRenderInFlight_ || (token && token->load())) {
+                    return;
+                }
+                hfRenderInFlight_ = false;
+                hfRenderCancel_.reset();
+                const bool loadOwnedBuild = hfPendingLoadOwned_;
+                const bool manualBuild = hfPendingManual_;
+                const bool preserveRatio = hfPendingPreserveRatio_;
+                const double ratio = hfPendingScrollRatio_;
+                if (result.ok && !result.image.isNull()) {
+                    if (loadOwnedBuild) {
+                        emitLoadStage(LoadStage::Finalize, QStringLiteral("正在准备预览"));
+                    }
+                    applyHighFidelityRenderSuccess(result, ratio);
+                    buildManual_ = false;
+                    buildPreserveRatio_ = false;
+                    buildChunks_.clear();
+                    buildChunkIndex_ = 0;
+                    lastReportedProgress_ = -1;
+                    hfFallbackHtml_.clear();
+                    hfFallbackAllowedPaths_.clear();
+                    hfFallbackResources_.clear();
+                    hfPendingIncremental_ = false;
+                    hfPendingLoadOwned_ = false;
+                    hfPendingManual_ = false;
+                    const bool hasOverlay = previewLoadingOverlay_ && previewLoadingOverlay_->isActive();
+                    if (previewRenderingActive_) {
+                        previewRenderingActive_ = false;
+                        emit previewRenderingChanged(false);
+                    }
+                    if (hasOverlay) {
+                        previewLoadingOverlay_->showCompleted(QStringLiteral("预览已就绪"),
+                                                              QStringLiteral("高保真预览渲染完成"));
+                    }
+                    if (manualBuild) {
+                        emit statusMessage(QStringLiteral("预览已刷新（%1 个字符）")
+                                               .arg(editor_->document()->characterCount()));
+                    }
+                    if (loadOwnedBuild) {
+                        loadPreviewBuildActive_ = false;
+                        loadSessionActive_ = false;
+                        loadHandoffDone_ = true;
+                        emitLoadStage(LoadStage::Ready, QStringLiteral("已就绪"));
+                    }
+                    scheduleHighFidelityWidthRefreshIfNeeded();
+                    const quint64 restoreEpoch = previewScrollEpoch_;
+                    QTimer::singleShot(0, this, [this, ratio, restoreEpoch, preserveRatio]() {
+                        if (!hfPreview_ || currentPreviewBackend_ != PreviewBackend::HighFidelity) {
+                            return;
+                        }
+                        if (scrollSyncEnabled_ && scrollSyncActive() && !pendingHeading_.active
+                            && !preserveRatio) {
+                            pendingPostBuildSync_ = true;
+                            scrollSyncSettleTimer_.start(0);
+                            scrollSyncQuietTimer_.start();
+                            return;
+                        }
+                        if (previewScrollEpoch_ == restoreEpoch) {
+                            BoolGuard guard(scrollSyncing_, true);
+                            hfPreview_->setScrollRatio(ratio);
+                            lastPreviewScrollValue_ = hfPreview_->scrollValue();
+                        }
+                    });
+                } else {
+                    const QString error = result.error.isEmpty() ? QStringLiteral("高保真渲染失败")
+                                                                 : result.error;
+                    hfLastError_ = error;
+                    hfFallbackKey_ = hfPendingFallbackKey_;
+                    emit statusMessage(QStringLiteral("高保真预览不可用，已回退兼容渲染：%1").arg(error));
+                    fallbackHighFidelityIncremental();
+                }
+            });
+    QThreadPool* pool = previewPrepPool_ ? previewPrepPool_ : QThreadPool::globalInstance();
+    watcher->setFuture(QtConcurrent::run(pool, [html, options, token]() {
+        if (token && token->load()) {
+            HighFidelityRenderResult canceled;
+            canceled.error = QStringLiteral("已取消");
+            return canceled;
+        }
+        return HighFidelityHtmlRenderer::renderHtml(html, options);
+    }));
+}
+
+void DocumentTab::fallbackHighFidelityIncremental()
+{
+    const double ratio = hfPendingScrollRatio_;
+    const bool preserve = hfPendingPreserveRatio_;
+    const bool manual = hfPendingManual_;
+    const QString fallbackHtml = applyThemeHtmlStructure(hfFallbackHtml_, theme_, previewFontPt_);
+    const QSet<QString> allowed = hfFallbackAllowedPaths_;
+    const QHash<QUrl, QImage> resources = hfFallbackResources_;
+    hfFallbackHtml_.clear();
+    hfFallbackAllowedPaths_.clear();
+    hfFallbackResources_.clear();
+    hfPendingIncremental_ = false;
+    hfPendingLoadOwned_ = false;
+    hfPendingManual_ = false;
+    hfPendingPreserveRatio_ = false;
+    hfPillShown_ = false;
+
+    buildScrollRatio_ = ratio;
+    buildPreserveRatio_ = preserve;
+    buildManual_ = manual;
+    buildChunks_ = splitHtmlTopLevel(fallbackHtml, kPreviewChunkChars);
+    buildChunkIndex_ = 0;
+    const QString baseDir = baseDirectory();
+    buildDoc_ = new PreviewDocument(baseDir, allowed, this);
+    buildDoc_->setUndoRedoEnabled(false);
+    buildDoc_->setDocumentMargin(previewPageMargin());
+    buildDoc_->setDefaultStyleSheet(previewStyleSheet());
+    buildDoc_->setBaseUrl(QUrl::fromLocalFile(baseDir + QLatin1Char('/')));
+    for (auto it = resources.constBegin(); it != resources.constEnd(); ++it) {
+        buildDoc_->addResource(QTextDocument::ImageResource, it.key(), it.value());
+    }
+    if (buildChunks_.isEmpty()) {
+        finishIncrementalBuild();
+        return;
+    }
+    const int totalChunks = buildChunks_.size();
+    if (previewLoadingOverlay_) {
+        if (hiddenByUser_) {
+            previewLoadingOverlay_->hideNow();
+        } else {
+            previewLoadingOverlay_->showProgress(
+                QStringLiteral("正在渲染预览 0/%1").arg(totalChunks), 0,
+                QStringLiteral("分块生成预览，界面保持可操作"));
+        }
+    }
+    emit previewProgressChanged(0, 0, totalChunks);
     if (hiddenByUser_) {
         buildPausedHidden_ = true;
         return;
@@ -3973,6 +4856,17 @@ void DocumentTab::finishIncrementalBuild()
         QScrollBar* sb = preview_->verticalScrollBar();
         sb->setValue(static_cast<int>(ratio * sb->maximum()));
         lastPreviewScrollValue_ = sb->value();
+    }
+    if (hfPreview_) {
+        hfPreview_->hide();
+        hfPreview_->clearResult();
+    }
+    if (previewStack_ && preview_) {
+        previewStack_->setCurrentWidget(preview_);
+    }
+    if (currentPreviewBackend_ != PreviewBackend::QTextDocument) {
+        currentPreviewBackend_ = PreviewBackend::QTextDocument;
+        emit previewBackendChanged(currentPreviewBackend_);
     }
     const quint64 restoreEpoch = previewScrollEpoch_;
     QTimer::singleShot(0, this, [this, ratio, restoreEpoch, preserveRatio]() {
@@ -4038,6 +4932,9 @@ void DocumentTab::finishIncrementalBuild()
 void DocumentTab::cancelIncrementalBuild()
 {
     ++buildEpoch_;
+    cancelHighFidelityRender();
+    buildHighFidelity_ = false;
+    buildHighFidelityKey_.clear();
     if (previewPrepCancel_) {
         previewPrepCancel_->store(true);
         previewPrepCancel_.reset();
@@ -4341,7 +5238,12 @@ void DocumentTab::onAnchorClicked(const QUrl& url)
         if (fragment.isEmpty()) {
             fragment = url.fragment();
         }
-        preview_->scrollToAnchor(fragment);
+        if (currentPreviewBackend_ == PreviewBackend::HighFidelity && hfPreview_
+            && hfPreview_->hasRenderResult()) {
+            hfPreview_->scrollToAnchor(fragment);
+        } else {
+            preview_->scrollToAnchor(fragment);
+        }
         return;
     }
     if (url.scheme() == QLatin1String("qingmo-wiki")) {
@@ -4450,12 +5352,16 @@ void DocumentTab::setEditorScroll(int value)
 
 int DocumentTab::previewScroll() const
 {
-    return preview_->verticalScrollBar()->value();
+    QScrollBar* bar = activePreviewScrollBar();
+    return bar ? bar->value() : 0;
 }
 
 void DocumentTab::setPreviewScroll(int value)
 {
-    preview_->verticalScrollBar()->setValue(value);
+    QScrollBar* bar = activePreviewScrollBar();
+    if (bar) {
+        bar->setValue(value);
+    }
 }
 
 void DocumentTab::setScrollSyncEnabled(bool enabled)
@@ -4496,12 +5402,15 @@ bool DocumentTab::scrollSyncActive() const
     if (!previewActive() || previewPlaceholder_ || previewPaused_ || buildDoc_) {
         return false;
     }
-    QTextDocument* pdoc = preview_->document();
     QTextDocument* edoc = editor_->document();
-    if (!pdoc || !edoc || pdoc->isEmpty() || edoc->isEmpty()) {
+    if (!edoc || edoc->isEmpty() || edoc->characterCount() <= 1) {
         return false;
     }
-    if (edoc->characterCount() <= 1) {
+    if (currentPreviewBackend_ == PreviewBackend::HighFidelity) {
+        return hfPreview_ && hfPreview_->hasRenderResult() && !hfRenderInFlight_;
+    }
+    QTextDocument* pdoc = preview_->document();
+    if (!pdoc || pdoc->isEmpty()) {
         return false;
     }
     return true;
@@ -4526,6 +5435,10 @@ void DocumentTab::invalidateScrollSyncAnchors()
 bool DocumentTab::ensureScrollSyncAnchors()
 {
     if (!editor_ || !preview_) {
+        return false;
+    }
+    if (currentPreviewBackend_ == PreviewBackend::HighFidelity) {
+        // 高保真后端使用比例映射，避免依赖 QTextDocument 标题块布局
         return false;
     }
     QTextDocument* edoc = editor_->document();
@@ -4727,7 +5640,8 @@ void DocumentTab::setScrollBarValueProgrammatic(QScrollBar* bar, int value)
     }
     if (editor_ && bar == editor_->verticalScrollBar()) {
         lastEditorScrollValue_ = bar->value();
-    } else if (preview_ && bar == preview_->verticalScrollBar()) {
+    } else if (QScrollBar* activeBar = activePreviewScrollBar(); bar == activeBar
+               || (preview_ && bar == preview_->verticalScrollBar())) {
         lastPreviewScrollValue_ = bar->value();
     }
 }
@@ -4749,7 +5663,14 @@ void DocumentTab::onEditorScrollValueChanged(int value)
 
 void DocumentTab::onPreviewScrollValueChanged(int value)
 {
-    const int previewMax = preview_ ? preview_->verticalScrollBar()->maximum() : 0;
+    QScrollBar* activeBar = activePreviewScrollBar();
+    const int previewMax = activeBar ? activeBar->maximum() : 0;
+    if (activeBar) {
+        QScrollBar* senderBar = qobject_cast<QScrollBar*>(sender());
+        if (senderBar && senderBar != activeBar) {
+            return;
+        }
+    }
     if (lastPreviewScrollValue_ > previewMax && value == previewMax) {
         lastPreviewScrollValue_ = value;
         return;
@@ -4785,7 +5706,7 @@ void DocumentTab::syncPreviewFromEditor(int editorValue)
         return;
     }
     QScrollBar* editorBar = editor_->verticalScrollBar();
-    QScrollBar* previewBar = preview_->verticalScrollBar();
+    QScrollBar* previewBar = activePreviewScrollBar();
     if (!editorBar || !previewBar) {
         return;
     }
@@ -4815,7 +5736,7 @@ void DocumentTab::syncEditorFromPreview(int previewValue)
         return;
     }
     QScrollBar* editorBar = editor_->verticalScrollBar();
-    QScrollBar* previewBar = preview_->verticalScrollBar();
+    QScrollBar* previewBar = activePreviewScrollBar();
     if (!editorBar || !previewBar) {
         return;
     }
@@ -5909,11 +6830,10 @@ void DocumentTab::leaveIrModeInternal()
     if (preview_) {
         preview_->setAccessibleName(QString());
         preview_->setAccessibleDescription(QString());
-        if (restoreOnly) {
-            preview_->setVisible(true);
-        } else {
-            preview_->setVisible(restoreVisible);
-        }
+        preview_->show();
+    }
+    if (previewContainer_) {
+        previewContainer_->setVisible(restoreOnly || restoreVisible);
     }
     if (restoreOnly || restoreVisible) {
         if (previewRestoreRatio_ >= 0.0) {
@@ -5975,7 +6895,7 @@ bool DocumentTab::setIrModeEnabled(bool enabled, QString* reason)
     if (loadInFlight_) {
         // 切模式取消当前加载纪元，丢弃过期 worker 结果
         cancelLoad();
-    } else if (previewPrepInFlight_ || buildDoc_) {
+    } else if (previewPrepInFlight_ || buildDoc_ || hfRenderInFlight_) {
         cancelIncrementalBuild();
     }
     if (!canEnterIrMode(&why)) {
@@ -6001,6 +6921,10 @@ bool DocumentTab::setIrModeEnabled(bool enabled, QString* reason)
     if (editorSide_) {
         editorSide_->setVisible(false);
     }
+    showQTextDocumentBackend();
+    if (previewContainer_) {
+        previewContainer_->setVisible(true);
+    }
     if (preview_) {
         preview_->setVisible(true);
     }
@@ -6025,7 +6949,10 @@ bool DocumentTab::setIrModeEnabled(bool enabled, QString* reason)
         if (preview_) {
             preview_->setAccessibleName(QString());
             preview_->setAccessibleDescription(QString());
-            preview_->setVisible(oldPreviewOnly ? true : oldPreviewVisible);
+            preview_->show();
+        }
+        if (previewContainer_) {
+            previewContainer_->setVisible(oldPreviewOnly ? true : oldPreviewVisible);
         }
         invalidateScrollSyncAnchors();
         if (oldPreviewOnly || oldPreviewVisible) {

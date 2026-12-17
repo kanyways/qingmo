@@ -28,6 +28,7 @@
 class QHideEvent;
 class QShowEvent;
 class QScrollBar;
+class QStackedLayout;
 class QThreadPool;
 class QSplitter;
 class QTextBrowser;
@@ -38,6 +39,8 @@ namespace qingmo {
 class CodeEditor;
 class ExternalFileWatcher;
 class FindReplaceBar;
+class HighFidelityPreviewWidget;
+struct HighFidelityRenderResult;
 class IrBlockEditor;
 class LoadingOverlay;
 class MarkdownHighlighter;
@@ -71,6 +74,27 @@ public:
     /** 预览文档中标记「代码块表格」与「圆角半径」的 QTextFormat 自定义属性键（与共享主题模块一致）。 */
     static constexpr int kPreviewCodeBlockTableProperty = kThemeCodeBlockTableProperty;
     static constexpr int kPreviewCodeBlockRadiusProperty = kThemeCodeBlockRadiusProperty;
+    /** 高保真预览自动判定可处理的最大 Markdown 字符数；超过后回退 QTextDocument。 */
+    static constexpr int kHighFidelityMaxChars = 256 * 1024;
+
+    /** 预览渲染后端。 */
+    enum class PreviewBackend {
+        QTextDocument, ///< Qt 富文本（QTextDocument）兼容路径，默认用于纯 Markdown。
+        HighFidelity   ///< litehtml + QPainter 高保真静态渲染路径（复杂 HTML/CSS 自动切换）。
+    };
+    Q_ENUM(PreviewBackend)
+
+    /**
+     * 自动判定给定 Markdown（及可选自定义 CSS）是否需要高保真渲染后端。
+     * 检测 `<style>`、`<details>/<summary>/<div>/<span>/<section>/<figure>/<dl>/<kbd>/<mark>/<sub>/<sup>/<svg>/<canvas>`
+     * 等复杂 HTML 标签、inline `style=`/`class=` 及 flex/grid/position/border-radius/box-shadow/text-shadow/
+     * 渐变/transform/opacity/var()/calc()/@media/@keyframes/伪元素等 CSS 特性；
+     * 围栏代码块与行内代码中的示例不参与判定；纯常见 Markdown 返回 false 走 QTextDocument。
+     * @param markdown Markdown 源文（已预处理嵌入前或后均可）。
+     * @param extraCss 额外 CSS（如自定义外观 CSS）；仅检测其中的复杂 CSS 特性。
+     * @return true 表示应使用高保真后端；超过 kHighFidelityMaxChars 或为空返回 false。
+     */
+    static bool shouldUseHighFidelityPreview(const QString& markdown, const QString& extraCss = QString());
 
     /**
      * 文档加载阶段（供加载遮罩步骤条与状态驱动；真实阶段推进，不伪造）。
@@ -156,6 +180,19 @@ public:
     CodeEditor* editor() const { return editor_; }
     QTextBrowser* preview() const { return preview_; }
     int previewFontSize() const { return previewFontPt_; }
+    /** 当前生效的预览后端（复杂 HTML/CSS 自动切到 HighFidelity，失败/超限回退 QTextDocument）。 */
+    PreviewBackend currentPreviewBackend() const { return currentPreviewBackend_; }
+    /** 是否启用高保真预览自动切换（默认开启）。 */
+    bool isHighFidelityPreviewEnabled() const { return highFidelityEnabled_; }
+    /**
+     * 启用或禁用高保真预览自动切换；切换后按当前文档重新判定并刷新预览（IR 模式保持 QTextDocument）。
+     * @param enabled true 启用自动切换；false 强制使用 QTextDocument。
+     */
+    void setHighFidelityPreviewEnabled(bool enabled);
+    /** 高保真预览显示控件（测试/截图/查询用；简单文档路径下隐藏）。 */
+    HighFidelityPreviewWidget* highFidelityPreviewWidget() const { return hfPreview_; }
+    /** 最近一次高保真渲染失败原因（成功或未失败时为空）。 */
+    QString lastHighFidelityError() const { return hfLastError_; }
 
     /** 应用自定义外观设置（字体族/行距/页边距/自定义 CSS），按需重建预览。 */
     void setAppearanceSettings(const AppearanceSettings& settings);
@@ -264,6 +301,8 @@ signals:
     void previewProgressChanged(int percent, int current, int total);
     /** 增量预览渲染状态变化（true=准备/分块中，false=完成或取消）。 */
     void previewRenderingChanged(bool active);
+    /** 当前生效预览后端变化（QTextDocument ↔ HighFidelity）。 */
+    void previewBackendChanged(PreviewBackend backend);
 
 private slots:
     void onTextChanged();
@@ -358,6 +397,31 @@ private:
     QString previewStyleSheet() const;
     /** 生效的预览文档页边距（主题默认 30px，可被外观设置覆盖）。 */
     int previewPageMargin() const;
+    /** 高保真预览合并样式（主题 previewCss + 页边距 + 外观 CSS，由渲染器再次安全清洗）。 */
+    QString highFidelityExtraCss() const;
+    /** 计算高保真渲染布局宽度（考虑预览容器宽度、滚动条与主题列宽）。 */
+    int highFidelityRenderWidth() const;
+    /** 高保真渲染完成后若视口宽度已变化，安排一次防抖重渲染（渲染中则等成功回调再检查）。 */
+    void scheduleHighFidelityWidthRefreshIfNeeded();
+    /** 高保真内容指纹（文本 + 外观 CSS + 主题 + 字号 + 页边距 + 宽度），用于失败回退抑制重复尝试。 */
+    QString highFidelityContentKey(const QString& markdown) const;
+    /** 当前生效的预览滚动条（QTextDocument 或高保真控件）。 */
+    QScrollBar* activePreviewScrollBar() const;
+    /** 预览区域（容器）当前是否可见。 */
+    bool previewSurfaceVisible() const;
+    /** 取消进行中的高保真渲染（递增纪元并置取消令牌；不直接修改 UI 状态）。 */
+    void cancelHighFidelityRender();
+    /** 切换预览容器到 QTextDocument 后端并更新 backend 信号。 */
+    void showQTextDocumentBackend();
+    /** 同步应用 QTextDocument 预览（原同步路径 / 高保真失败回退共用）。 */
+    void applyQTextPreviewSync(const QString& text, bool manual, double scrollRatio);
+    /** 将成功的高保真结果安装到控件并切换后端（保持滚动比例）。 */
+    void applyHighFidelityRenderSuccess(const HighFidelityRenderResult& result, double scrollRatio);
+    /** 高保真增量路径准备完成后启动后台排版/绘制。 */
+    void startHighFidelityIncremental(const QString& html, const QHash<QUrl, QImage>& resources,
+                                      const QSet<QString>& allowedImagePaths);
+    /** 高保真增量路径失败时回退到 QTextDocument 分块构建。 */
+    void fallbackHighFidelityIncremental();
     /** 预览前预处理块级嵌入（![[...]] / !((...))），无索引或无文件路径时原样返回。 */
     QString preprocessEmbeds(const QString& markdown) const;
     /** 预览链接悬停反馈：高亮当前悬停链接并切换手型光标。 */
@@ -409,6 +473,9 @@ private:
 
     CodeEditor* editor_ = nullptr;
     QTextBrowser* preview_ = nullptr;
+    QWidget* previewContainer_ = nullptr;
+    QStackedLayout* previewStack_ = nullptr;
+    HighFidelityPreviewWidget* hfPreview_ = nullptr;
     IrBlockEditor* irEditor_ = nullptr;
     QSplitter* splitter_ = nullptr;
     QWidget* editorSide_ = nullptr;
@@ -503,6 +570,30 @@ private:
     bool previewOnly_ = false;
     bool verticalSplit_ = false;
 
+    // 高保真预览后端状态（自动切换 / 异步渲染 / 回退）
+    PreviewBackend currentPreviewBackend_ = PreviewBackend::QTextDocument;
+    bool highFidelityEnabled_ = true;
+    bool hfRenderInFlight_ = false;
+    quint64 hfRenderEpoch_ = 0;
+    std::shared_ptr<std::atomic_bool> hfRenderCancel_;
+    QString hfFallbackKey_;
+    QString hfLastError_;
+    QString hfPendingFallbackKey_;
+    double hfPendingScrollRatio_ = 0.0;
+    bool hfPendingManual_ = false;
+    bool hfPendingLoadOwned_ = false;
+    bool hfPendingIncremental_ = false;
+    bool hfPendingPreserveRatio_ = false;
+    bool hfPillShown_ = false;
+    bool hfDeferredHidden_ = false;
+    bool buildHighFidelity_ = false;
+    QString buildHighFidelityKey_;
+    QString hfFallbackHtml_;
+    QSet<QString> hfFallbackAllowedPaths_;
+    QHash<QUrl, QImage> hfFallbackResources_;
+    qreal hfLastRenderWidth_ = 0.0;
+    Theme hfRenderTheme_; ///< 最近一次启动高保真渲染时使用的主题（用于隐藏标签后台换主题后的失效判断）
+
     // 统一视图模式状态与滚动保持
     ViewMode lastNotifiedViewMode_ = ViewMode::Split; ///< 最近一次发出的 viewModeChanged 值
     int viewModeTransitionDepth_ = 0;                 ///< 模式切换嵌套深度（>0 时合并信号）
@@ -591,3 +682,4 @@ private:
 
 Q_DECLARE_METATYPE(qingmo::DocumentTab::ViewMode)
 Q_DECLARE_METATYPE(qingmo::DocumentTab::LoadStage)
+Q_DECLARE_METATYPE(qingmo::DocumentTab::PreviewBackend)
