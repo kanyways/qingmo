@@ -4129,6 +4129,10 @@ void DocumentTab::onBuildChunk()
             chunk = processMath(processDiagrams(chunk, &chunkResources, resetMediaState),
                                 &chunkResources, resetMediaState);
             for (auto it = chunkResources.constBegin(); it != chunkResources.constEnd(); ++it) {
+                if (buildAddedResources_.contains(it.key())) {
+                    continue;
+                }
+                buildAddedResources_.insert(it.key());
                 buildDoc_->addResource(QTextDocument::ImageResource, it.key(), it.value());
             }
         }
@@ -4626,6 +4630,7 @@ void DocumentTab::onPreviewPrepared(quint64 epoch, const QString& htmlIn,
     // 避免超大文档（大量公式/图表）在单次 GUI 调用里同步阻塞。
     buildProcessMediaPerChunk_ = true;
     buildMediaFirstChunk_ = true;
+    buildAddedResources_.clear();
     buildChunks_ = splitHtmlTopLevel(htmlIn, kPreviewChunkChars);
     buildChunkIndex_ = 0;
 
@@ -4636,6 +4641,7 @@ void DocumentTab::onPreviewPrepared(quint64 epoch, const QString& htmlIn,
     buildDoc_->setDefaultStyleSheet(previewStyleSheet());
     buildDoc_->setBaseUrl(QUrl::fromLocalFile(baseDir + QLatin1Char('/')));
     for (auto it = resources.constBegin(); it != resources.constEnd(); ++it) {
+        buildAddedResources_.insert(it.key());
         buildDoc_->addResource(QTextDocument::ImageResource, it.key(), it.value());
     }
 
@@ -4803,6 +4809,7 @@ void DocumentTab::fallbackHighFidelityIncremental()
     hfPendingIncremental_ = false;
     buildProcessMediaPerChunk_ = false;
     buildMediaFirstChunk_ = false;
+    buildAddedResources_.clear();
     hfPendingLoadOwned_ = false;
     hfPendingManual_ = false;
     hfPendingPreserveRatio_ = false;
@@ -4820,6 +4827,7 @@ void DocumentTab::fallbackHighFidelityIncremental()
     buildDoc_->setDefaultStyleSheet(previewStyleSheet());
     buildDoc_->setBaseUrl(QUrl::fromLocalFile(baseDir + QLatin1Char('/')));
     for (auto it = resources.constBegin(); it != resources.constEnd(); ++it) {
+        buildAddedResources_.insert(it.key());
         buildDoc_->addResource(QTextDocument::ImageResource, it.key(), it.value());
     }
     if (buildChunks_.isEmpty()) {
@@ -4850,6 +4858,7 @@ void DocumentTab::finishIncrementalBuild()
     buildPausedHidden_ = false;
     buildProcessMediaPerChunk_ = false;
     buildMediaFirstChunk_ = false;
+    buildAddedResources_.clear();
     const bool loadOwned = loadPreviewBuildActive_;
     if (!buildDoc_) {
         if (previewLoadingOverlay_ && previewLoadingOverlay_->isActive()) {
@@ -4979,6 +4988,7 @@ void DocumentTab::cancelIncrementalBuild()
     buildHighFidelityKey_.clear();
     buildProcessMediaPerChunk_ = false;
     buildMediaFirstChunk_ = false;
+    buildAddedResources_.clear();
     if (previewPrepCancel_) {
         previewPrepCancel_->store(true);
         previewPrepCancel_.reset();

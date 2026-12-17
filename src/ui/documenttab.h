@@ -66,7 +66,7 @@ public:
     /** 大纲/字数统计上限。 */
     static constexpr int kAnalysisMaxChars = 4 * 1024 * 1024;
     /** 超大文档分块渲染时每块的目标 HTML 字符数（小分片控制单帧插入耗时，目标 <50ms）。 */
-    static constexpr int kPreviewChunkChars = 1024;
+    static constexpr int kPreviewChunkChars = 4096;
     /** 主题切换时就地重着色的最大字符数（更大的文档走异步分块重建，避免逐段重排卡顿）。 */
     static constexpr int kRecolorMaxChars = 32 * 1024;
     /** IR 模式允许的最大顶层块数（超过后安全降级，不进入/退出 IR）。 */
@@ -637,6 +637,8 @@ private:
     QHash<QString, QImage> mathCache_;
     bool buildProcessMediaPerChunk_ = false;
     bool buildMediaFirstChunk_ = false;
+    /** 分块构建期间已注册到 buildDoc_ 的图片资源 URL，避免重复 addResource 触发资源缓存失效。 */
+    QSet<QUrl> buildAddedResources_;
     /** 当前预览中 Mermaid 图表 key -> 原始源码；每次刷新重建，供点击时高清重渲染。 */
     QHash<QString, QString> diagramSources_;
     /** 最近一次预览渲染图表使用的逻辑最大宽度；用于窗口变窄时触发重渲染。 */
