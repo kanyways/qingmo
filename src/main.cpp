@@ -1,15 +1,20 @@
 // QingMo - 应用入口
 #include "services/singleinstance.h"
 #include "ui/appicons.h"
+#include "ui/documenttab.h"
+#include "ui/loadingoverlay.h"
 #include "ui/mainwindow.h"
 
 #include <QApplication>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QString>
 #include <QTextStream>
 #include <QTimer>
 #include <QTranslator>
+
+#include <memory>
 
 namespace {
 
@@ -137,10 +142,39 @@ int main(int argc, char* argv[])
     window.show();
 
     if (!screenshotPath.isEmpty()) {
-        QTimer::singleShot(700, &app, [&window, screenshotPath]() {
-            window.grab().save(screenshotPath);
-            QApplication::quit();
+        // 等待文件加载/预览渲染/遮罩淡出完成后再截图，避免把加载中画面当成最终界面
+        auto* pollTimer = new QTimer(&app);
+        pollTimer->setInterval(100);
+        auto elapsed = std::make_shared<QElapsedTimer>();
+        elapsed->start();
+        QObject::connect(pollTimer, &QTimer::timeout, &app,
+                         [&window, &app, screenshotPath, pollTimer, elapsed]() {
+            bool busy = window.isOpenQueueActive();
+            if (!busy) {
+                const QList<qingmo::DocumentTab*> tabs = window.findChildren<qingmo::DocumentTab*>();
+                for (qingmo::DocumentTab* tab : tabs) {
+                    if (!tab || !tab->isVisible()) {
+                        continue;
+                    }
+                    if (tab->isLoading() || tab->isLoadInProgress() || tab->isPreviewRendering()
+                        || (tab->loadingOverlay() && tab->loadingOverlay()->isActive())
+                        || (tab->previewLoadingOverlay()
+                            && tab->previewLoadingOverlay()->isActive())) {
+                        busy = true;
+                        break;
+                    }
+                }
+            }
+            const qint64 elapsedMs = elapsed->elapsed();
+            if ((!busy && elapsedMs >= 500) || elapsedMs >= 15000) {
+                pollTimer->stop();
+                QTimer::singleShot(80, &app, [&window, screenshotPath]() {
+                    window.grab().save(screenshotPath);
+                    QApplication::quit();
+                });
+            }
         });
+        pollTimer->start();
     } else if (smokeTest) {
         QTimer::singleShot(400, &app, &QCoreApplication::quit);
     }

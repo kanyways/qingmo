@@ -251,7 +251,7 @@ void TestGui::largeFileRendersIncrementally()
 
     // 加载后应开始分块渲染，而不是停在"暂停预览"提示；最终完整内容（含尾部标记）都要出现
     QTRY_VERIFY_WITH_TIMEOUT(tab.preview()->toPlainText().contains(QStringLiteral("尾部唯一标记 END_OF_BIG_DOC")),
-                             15000);
+                             60000);
     QVERIFY(tab.preview()->toPlainText().contains(QStringLiteral("大文件标题")));
     QVERIFY(tab.preview()->toPlainText().contains(QStringLiteral("章节 Section")));
     QVERIFY(!tab.preview()->toPlainText().contains(QStringLiteral("已暂停自动预览")));

@@ -2268,13 +2268,13 @@ void MainWindow::closeTab(int index)
     if (!tab) {
         return;
     }
-    if (!commitIrEditForTab(tab)) {
+    const bool wasActiveLoad = (tab == activeLoadTab_.data()) || tab->isLoadInProgress();
+    if (!wasActiveLoad && !commitIrEditForTab(tab)) {
         return;
     }
-    if (!maybeSave(tab)) {
+    if (!wasActiveLoad && !maybeSave(tab)) {
         return;
     }
-    const bool wasActiveLoad = (tab == activeLoadTab_.data());
     if (lastActiveTab_ == tab) {
         lastActiveTab_ = nullptr;
     }
