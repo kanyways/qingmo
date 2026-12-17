@@ -1554,9 +1554,8 @@ QMainWindow, QDialog { background: %windowBg%; }
 QWidget { color: %text%; font-family: "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "Microsoft YaHei", "PingFang SC", sans-serif; font-size: 10pt; }
 QMenuBar { background: %windowBg%; color: %text%; padding: 4px 10px; border: none; }
 QMenuBar::item { padding: 5px 10px; border-radius: 6px; background: transparent; }
-QMenuBar::item:focus { background: %accentSoft%; color: %accent%; }
 QMenuBar::item:selected { background: %hover%; }
-QMenuBar::item:hover { background: %hover%; }
+QMenuBar::item:focus { background: %accentSoft%; color: %accent%; }
 QWidget#TitleBar { background: %windowBg%; border-bottom: 1px solid %border%; }
 QWidget#TitleBar QMenuBar { background: transparent; padding: 0; margin: 0; border: none; }
 QWidget#TitleBar QMenuBar::item { padding: 6px 10px; }
