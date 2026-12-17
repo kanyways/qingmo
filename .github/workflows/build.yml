@@ -714,6 +714,7 @@ jobs:
     name: macOS Apple Silicon (arm64)
     # GitHub 的 Apple Silicon runner 标签；若后续标签变化，可换用 macos-14 / macos-15 的 arm64 runner
     runs-on: macos-15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -737,15 +738,19 @@ jobs:
           fi
           echo ">>> QingMo ${VERSION} macOS arm64 构建（Qt: $("${QT_PREFIX}/bin/qmake" -query QT_VERSION)，前缀: ${QT_PREFIX}）"
 
+          echo ">>> [$(date -u +%H:%M:%S)] cmake configure"
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_PREFIX_PATH="${QT_PREFIX}" \
               -DCMAKE_OSX_ARCHITECTURES=arm64 \
               -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
               -DQINGMO_BUILD_TESTS=ON -DQINGMO_BUILD_BENCH=OFF
+          echo ">>> [$(date -u +%H:%M:%S)] cmake build"
           cmake --build build --parallel
-
+          echo ">>> [$(date -u +%H:%M:%S)] test_core"
           ./build/test_core
-          QT_QPA_PLATFORM=offscreen ctest --test-dir build --output-on-failure
+          echo ">>> [$(date -u +%H:%M:%S)] ctest"
+          QT_QPA_PLATFORM=offscreen ctest --test-dir build --output-on-failure --stop-on-failure --timeout 120
+          echo ">>> [$(date -u +%H:%M:%S)] ctest done"
 
           # ---------- Quick Look 生成器（旧式 .qlgenerator，未实机验证；失败不阻塞主流程） ----------
           QL_READY=0
