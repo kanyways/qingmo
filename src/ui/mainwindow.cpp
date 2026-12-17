@@ -884,7 +884,9 @@ void MainWindow::buildActions()
     actFocusMode_ = new QAction(QStringLiteral("专注模式"), this);
     actFocusMode_->setCheckable(true);
     actFocusMode_->setShortcut(QKeySequence(Qt::Key_F8));
-    actFocusMode_->setStatusTip(QStringLiteral("隐藏菜单/工具栏/侧栏/状态栏，专注写作 (F8)"));
+    actFocusMode_->setStatusTip(QStringLiteral("隐藏菜单/工具栏/侧栏/状态栏，专注写作 (F8 退出 / Esc)"));
+    // 同时挂到主窗口自身：专注模式会隐藏菜单栏/工具栏，仅挂在其中会让 F8 快捷键失效无法退出。
+    addAction(actFocusMode_);
     connect(actFocusMode_, &QAction::toggled, this, &MainWindow::setFocusMode);
 
     actTypewriter_ = new QAction(QStringLiteral("打字机模式"), this);
@@ -4315,6 +4317,21 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
         }
     }
     return QMainWindow::eventFilter(watched, event);
+}
+
+void MainWindow::keyPressEvent(QKeyEvent* event)
+{
+    // 专注模式快捷键 F8 之外的兜底退出键；子控件/弹窗未消费的 Esc 才会冒泡到这里。
+    if (focusMode_ && event->key() == Qt::Key_Escape
+        && !QApplication::activePopupWidget() && !QApplication::activeModalWidget()) {
+        DocumentTab* tab = currentTab();
+        if (!tab || !tab->hasActiveIrEdit()) {
+            setFocusMode(false);
+            event->accept();
+            return;
+        }
+    }
+    QMainWindow::keyPressEvent(event);
 }
 
 void MainWindow::closeEvent(QCloseEvent* event)

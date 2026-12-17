@@ -137,6 +137,7 @@ private slots:
     void imageViewerSingleInstanceAndFocusReturn();
     void taskCheckboxToggleFromPreview();
     void themeLinkUnderlineAndCodeBlockBorders();
+    void focusModeKeyboardExit();
 };
 
 void TestGui::openFileShowsPreviewAndOutline()
@@ -1988,6 +1989,49 @@ void TestGui::themeLinkUnderlineAndCodeBlockBorders()
     }()), 3000);
     QVERIFY(findAnchorFormat(QStringLiteral("https://example.com"), false, &linkFormat));
     QCOMPARE(linkFormat.underlineColor(), tab.theme().accent);
+}
+
+void TestGui::focusModeKeyboardExit()
+{
+    MainWindow window;
+    window.openFiles({QStringLiteral(QINGMO_SOURCE_DIR "/examples/welcome.md")});
+    window.resize(1000, 650);
+    window.show();
+    window.activateWindow();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    QTest::qWait(30);
+
+    QAction* focus = nullptr;
+    for (QAction* a : window.findChildren<QAction*>()) {
+        if (a->text().contains(QStringLiteral("专注模式"))) {
+            focus = a;
+            break;
+        }
+    }
+    QVERIFY(focus != nullptr);
+    QMenuBar* appMenu = window.findChild<QMenuBar*>(QStringLiteral("AppMenuBar"));
+    QVERIFY(appMenu != nullptr);
+    DocumentTab* tab = window.findChild<DocumentTab*>();
+    QVERIFY(tab != nullptr);
+    CodeEditor* editor = tab->editor();
+    QVERIFY(editor != nullptr);
+    editor->setFocus();
+    QTest::qWait(20);
+
+    // 专注模式隐藏菜单/工具栏后，F8 必须仍能再次触发退出（Qt 仅会在可见关联控件上注册 QAction 快捷键）。
+    QTest::keyClick(editor, Qt::Key_F8);
+    QTRY_VERIFY_WITH_TIMEOUT(focus->isChecked(), 2000);
+    QVERIFY(!appMenu->isVisible());
+    QTest::keyClick(editor, Qt::Key_F8);
+    QTRY_VERIFY_WITH_TIMEOUT(!focus->isChecked(), 2000);
+    QVERIFY(appMenu->isVisible());
+
+    // Esc 兜底退出专注模式。
+    QTest::keyClick(editor, Qt::Key_F8);
+    QTRY_VERIFY_WITH_TIMEOUT(focus->isChecked(), 2000);
+    QTest::keyClick(editor, Qt::Key_Escape);
+    QTRY_VERIFY_WITH_TIMEOUT(!focus->isChecked(), 2000);
+    QVERIFY(appMenu->isVisible());
 }
 
 QTEST_MAIN(TestGui)
