@@ -382,6 +382,7 @@ jobs:
             mingw-w64-x86_64-cmake
             mingw-w64-x86_64-ninja
             mingw-w64-x86_64-qt5-base
+            mingw-w64-x86_64-qt5-tools
 
       # setup-msys2@v2 默认把 MSYS2 安装到临时目录（D:\a\_temp\msys64），
       # 不再是 C:\msys64；通过 action 输出 msys2-location 取得真实安装路径。

@@ -107,7 +107,7 @@ xdg-mime default com.qingmo.editor.desktop text/markdown text/x-markdown applica
 安装 [MSYS2](https://www.msys2.org/) 后，在 **MSYS2 MinGW64** 终端安装依赖：
 
 ```bash
-pacman -S --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-qt5-base
+pacman -S --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-qt5-base mingw-w64-x86_64-qt5-tools
 ```
 
 构建与测试：
