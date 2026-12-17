@@ -50,6 +50,7 @@
 #include <QFileInfo>
 #include <QFont>
 #include <QGuiApplication>
+#include <QCursor>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QMenu>
@@ -1181,6 +1182,28 @@ void MainWindow::buildMenus()
     connect(shortcutsAct, &QAction::triggered, this, &MainWindow::showShortcuts);
     helpMenu->addSeparator();
     helpMenu->addAction(actAbout_);
+
+    // 菜单关闭后若指针已离开菜单栏，清除残留的激活/焦点高亮，避免“文件”等一直保持选中外观
+    for (QAction* topAction : menuBar_->actions()) {
+        QMenu* menu = topAction ? topAction->menu() : nullptr;
+        if (!menu) {
+            continue;
+        }
+        connect(menu, &QMenu::aboutToHide, this, [this]() {
+            QTimer::singleShot(0, this, [this]() {
+                if (!menuBar_ || QApplication::activePopupWidget()) {
+                    return;
+                }
+                const QRect barRect(menuBar_->mapToGlobal(QPoint(0, 0)), menuBar_->size());
+                if (!barRect.contains(QCursor::pos())) {
+                    menuBar_->setActiveAction(nullptr);
+                    if (menuBar_->hasFocus()) {
+                        menuBar_->clearFocus();
+                    }
+                }
+            });
+        });
+    }
 }
 
 void MainWindow::buildToolBar()
@@ -4281,6 +4304,15 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
             }
             return true;
         }
+    }
+    if (menuBar_ && watched == menuBar_ && event->type() == QEvent::Leave) {
+        if (!QApplication::activePopupWidget()) {
+            menuBar_->setActiveAction(nullptr);
+            if (menuBar_->hasFocus()) {
+                menuBar_->clearFocus();
+            }
+        }
+        return QMainWindow::eventFilter(watched, event);
     }
     if (watched == extensionStatusLabel_ && event->type() == QEvent::MouseButtonRelease) {
         auto* mouseEvent = static_cast<QMouseEvent*>(event);

@@ -480,6 +480,7 @@ private slots:
     void loadFileIRCommitFailureCleansUp();
     void viewModeScrollThemeExportStability();
     void viewModeSwitcherControl();
+    void viewModeSwitcherAnimationAndHover();
 };
 
 void TestDocumentTab::scrollSyncEditorToPreviewAndBack()
@@ -2809,6 +2810,64 @@ void TestDocumentTab::viewModeSwitcherControl()
     QVERIFY(QFileInfo::exists(shotDir + QStringLiteral("/switcher_light_split.png")));
     QVERIFY(QFileInfo::exists(shotDir + QStringLiteral("/switcher_dark_ir.png")));
     QVERIFY(QFileInfo::exists(shotDir + QStringLiteral("/switcher_dark_preview_unavailable.png")));
+}
+
+void TestDocumentTab::viewModeSwitcherAnimationAndHover()
+{
+    ViewModeSwitcher switcher;
+    switcher.setTheme(makeThemeById(QStringLiteral("simple")));
+    switcher.resize(switcher.sizeHint());
+    switcher.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&switcher));
+    QCoreApplication::processEvents();
+
+    QToolButton* split = switcher.findChild<QToolButton*>(QStringLiteral("ViewModeSplitButton"));
+    QToolButton* source = switcher.findChild<QToolButton*>(QStringLiteral("ViewModeSourceButton"));
+    QToolButton* preview = switcher.findChild<QToolButton*>(QStringLiteral("ViewModePreviewButton"));
+    QVERIFY(split && source && preview);
+
+    const QRectF splitRect(split->geometry());
+    const QRectF sourceRect(source->geometry());
+    QCOMPARE(switcher.indicatorRect(), splitRect);
+    QVERIFY(!switcher.isIndicatorAnimating());
+
+    // 点击切换：选中滑块从当前分段平滑滑动到目标分段（动画中间态与终态）
+    QTest::mouseClick(source, Qt::LeftButton);
+    QVERIFY(switcher.isIndicatorAnimating());
+    const QRectF during = switcher.indicatorRect();
+    QVERIFY(during != sourceRect);
+    QCOMPARE(switcher.mode(), DocumentTab::ViewMode::SourceOnly);
+    QTRY_VERIFY_WITH_TIMEOUT(!switcher.isIndicatorAnimating(), 2000);
+    QCOMPARE(switcher.indicatorRect(), sourceRect);
+    QVERIFY(source->isChecked());
+    QVERIFY(!split->isChecked());
+
+    // 悬停反馈由父控件绘制，鼠标进入显示、离开立即清除（不残留）
+    const QPoint probe(preview->geometry().left() + 4, preview->geometry().center().y());
+    const QColor baseColor = switcher.grab().toImage().pixelColor(probe);
+    QEvent enter(QEvent::Enter);
+    QApplication::sendEvent(preview, &enter);
+    QCoreApplication::processEvents();
+    const QColor hoverColor = switcher.grab().toImage().pixelColor(probe);
+    QVERIFY2(hoverColor != baseColor,
+             qPrintable(QStringLiteral("base=%1 hover=%2").arg(baseColor.name(), hoverColor.name())));
+    QEvent leave(QEvent::Leave);
+    QApplication::sendEvent(preview, &leave);
+    QCoreApplication::processEvents();
+    const QColor afterLeave = switcher.grab().toImage().pixelColor(probe);
+    QCOMPARE(afterLeave, baseColor);
+
+    // 减少动效模式下立即定位（不启动动画）
+    QByteArray oldReduce = qgetenv("QINGMO_REDUCE_MOTION");
+    qputenv("QINGMO_REDUCE_MOTION", "1");
+    switcher.setMode(DocumentTab::ViewMode::PreviewOnly);
+    QVERIFY(!switcher.isIndicatorAnimating());
+    QCOMPARE(switcher.indicatorRect(), QRectF(preview->geometry()));
+    if (oldReduce.isEmpty()) {
+        qunsetenv("QINGMO_REDUCE_MOTION");
+    } else {
+        qputenv("QINGMO_REDUCE_MOTION", oldReduce);
+    }
 }
 
 QTEST_MAIN(TestDocumentTab)

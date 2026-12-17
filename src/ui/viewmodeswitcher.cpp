@@ -1,16 +1,24 @@
 // QingMo - 视图模式分段切换控件实现
 #include "ui/viewmodeswitcher.h"
 
+#include <QAbstractAnimation>
 #include <QButtonGroup>
 #include <QColor>
+#include <QEasingCurve>
 #include <QEvent>
 #include <QFontMetricsF>
 #include <QHBoxLayout>
+#include <QHideEvent>
 #include <QKeyEvent>
+#include <QLayout>
+#include <QPainter>
 #include <QPalette>
+#include <QResizeEvent>
+#include <QShowEvent>
 #include <QSignalBlocker>
 #include <QStyle>
 #include <QToolButton>
+#include <QVariantAnimation>
 #include <QtMath>
 
 namespace qingmo {
@@ -41,6 +49,18 @@ QColor composeOn(const QColor& color, const QColor& background)
 QString hexColor(const QColor& color)
 {
     return color.name(QColor::HexRgb);
+}
+
+/** 是否要求减少动效（与 LoadingOverlay 相同的环境变量约定）。 */
+bool prefersReducedMotion()
+{
+    const QByteArray value = qgetenv("QINGMO_REDUCE_MOTION").trimmed();
+    if (value.isEmpty()) {
+        return false;
+    }
+    return value == "1" || value.compare("true", Qt::CaseInsensitive) == 0
+        || value.compare("on", Qt::CaseInsensitive) == 0
+        || value.compare("yes", Qt::CaseInsensitive) == 0;
 }
 
 } // namespace
@@ -85,6 +105,23 @@ ViewModeSwitcher::ViewModeSwitcher(QWidget* parent)
     mode_ = DocumentTab::ViewMode::Split;
     updateButtonTexts();
     setTheme(theme_);
+    indicatorAnim_ = new QVariantAnimation(this);
+    indicatorAnim_->setDuration(230);
+    indicatorAnim_->setEasingCurve(QEasingCurve::OutCubic);
+    connect(indicatorAnim_, &QVariantAnimation::valueChanged, this, [this](const QVariant& value) {
+        const qreal t = value.toReal();
+        auto lerp = [t](qreal a, qreal b) { return a + (b - a) * t; };
+        indicatorRect_ = QRectF(lerp(animStartRect_.x(), animEndRect_.x()),
+                                lerp(animStartRect_.y(), animEndRect_.y()),
+                                lerp(animStartRect_.width(), animEndRect_.width()),
+                                lerp(animStartRect_.height(), animEndRect_.height()));
+        update();
+    });
+    connect(indicatorAnim_, &QVariantAnimation::finished, this, [this]() {
+        indicatorRect_ = animEndRect_;
+        update();
+    });
+    applyIndicatorImmediately();
 }
 
 ViewModeSwitcher::~ViewModeSwitcher() = default;
@@ -110,7 +147,9 @@ QToolButton* ViewModeSwitcher::createButton(const QString& objectName, DocumentT
     buttons_.append(button);
 
     connect(button, &QToolButton::clicked, this, [this, mode]() {
+        const DocumentTab::ViewMode previous = mode_;
         mode_ = mode;
+        updateIndicatorForMode(mode, mode != previous || isIndicatorAnimating());
         emit modeRequested(mode);
     });
     return button;
@@ -133,17 +172,18 @@ QToolButton* ViewModeSwitcher::button(DocumentTab::ViewMode mode) const
 
 void ViewModeSwitcher::setMode(DocumentTab::ViewMode mode)
 {
+    const DocumentTab::ViewMode previous = mode_;
     mode_ = mode;
-    if (!group_) {
-        return;
+    if (group_) {
+        QToolButton* target = button(mode);
+        group_->setExclusive(false);
+        for (QToolButton* candidate : buttons_) {
+            QSignalBlocker blocker(candidate);
+            candidate->setChecked(candidate == target);
+        }
+        group_->setExclusive(true);
     }
-    QToolButton* target = button(mode);
-    group_->setExclusive(false);
-    for (QToolButton* candidate : buttons_) {
-        QSignalBlocker blocker(candidate);
-        candidate->setChecked(candidate == target);
-    }
-    group_->setExclusive(true);
+    updateIndicatorForMode(mode, mode != previous || isIndicatorAnimating());
 }
 
 void ViewModeSwitcher::setIrAvailable(bool available)
@@ -261,14 +301,28 @@ void ViewModeSwitcher::applyThemeToButtons()
         checkedFg = ensureContrast(checkedFg, checkedBg, 4.5);
     }
 
+    panelBg_ = panelBg;
+    borderColor_ = border;
+    normalFg_ = normalFg;
+    hoverBg_ = hoverBg;
+    hoverFg_ = hoverFg;
+    pressedBg_ = pressedBg;
+    pressedFg_ = pressedFg;
+    checkedBg_ = checkedBg;
+    checkedHoverBg_ = checkedHoverBg;
+    checkedFg_ = checkedFg;
+    accentBorder_ = accentBorder;
+    focusColor_ = focusColor;
+    unavailableFg_ = unavailableFg;
+
+    // 滑块由父控件 paintEvent 自绘（支持平滑滑动动画）；按钮本身绘制文字与焦点环，背景保持透明
     const QString style = QStringLiteral(R"QSS(
 #ViewModeSwitcher {
-    background-color: %panelBg%;
-    border: 1px solid %border%;
-    border-radius: 9px;
+    background: transparent;
+    border: none;
 }
 #ViewModeSwitcher QToolButton {
-    background-color: transparent;
+    background: transparent;
     color: %normalFg%;
     border: 1px solid transparent;
     border-radius: 7px;
@@ -276,24 +330,21 @@ void ViewModeSwitcher::applyThemeToButtons()
     font-size: 9pt;
     font-weight: normal;
 }
-#ViewModeSwitcher QToolButton:hover {
-    background-color: %hoverBg%;
+#ViewModeSwitcher QToolButton:hover:!checked {
     color: %hoverFg%;
 }
 #ViewModeSwitcher QToolButton:pressed {
-    background-color: %pressedBg%;
     color: %pressedFg%;
 }
 #ViewModeSwitcher QToolButton:checked {
-    background-color: %checkedBg%;
     color: %checkedFg%;
-    border: 1px solid %accentBorder%;
     font-weight: bold;
 }
 #ViewModeSwitcher QToolButton:checked:hover {
-    background-color: %checkedHoverBg%;
     color: %checkedFg%;
-    border: 1px solid %accentBorder%;
+}
+#ViewModeSwitcher QToolButton:disabled {
+    color: %unavailableFg%;
 }
 #ViewModeSwitcher QToolButton#ViewModeIrButton[unavailable="true"] {
     color: %unavailableFg%;
@@ -368,10 +419,200 @@ void ViewModeSwitcher::applyThemeToButtons()
         button->setPalette(bp);
     }
     updateGeometry();
+    if (!isIndicatorAnimating()) {
+        applyIndicatorImmediately();
+    }
+    update();
+}
+
+bool ViewModeSwitcher::isIndicatorAnimating() const
+{
+    return indicatorAnim_ && indicatorAnim_->state() == QAbstractAnimation::Running;
+}
+
+QRectF ViewModeSwitcher::targetRectForButton(QToolButton* button) const
+{
+    if (!button) {
+        return QRectF();
+    }
+    const QRect geometry(button->geometry());
+    if (geometry.width() <= 0 || geometry.height() <= 0) {
+        return QRectF();
+    }
+    return QRectF(geometry);
+}
+
+QRectF ViewModeSwitcher::targetRectForMode(DocumentTab::ViewMode mode) const
+{
+    return targetRectForButton(this->button(mode));
+}
+
+void ViewModeSwitcher::applyIndicatorImmediately()
+{
+    if (indicatorAnim_) {
+        indicatorAnim_->stop();
+    }
+    const QRectF target = targetRectForMode(mode_);
+    if (target.isValid() && !target.isEmpty()) {
+        indicatorRect_ = target;
+    }
+    update();
+}
+
+void ViewModeSwitcher::animateIndicatorTo(const QRectF& target)
+{
+    if (!target.isValid() || target.isEmpty()) {
+        return;
+    }
+    if (!indicatorAnim_ || !isVisible() || prefersReducedMotion()
+        || indicatorRect_.isNull() || indicatorRect_.isEmpty()) {
+        applyIndicatorImmediately();
+        return;
+    }
+    const QRectF current = indicatorRect_;
+    if (current == target) {
+        indicatorAnim_->stop();
+        indicatorRect_ = target;
+        update();
+        return;
+    }
+    indicatorAnim_->stop();
+    // stop() 可能触发 finished 把 indicatorRect_ 设为旧终点，恢复为动画当前帧再反向/继续
+    indicatorRect_ = current;
+    animStartRect_ = current;
+    animEndRect_ = target;
+    indicatorAnim_->setStartValue(0.0);
+    indicatorAnim_->setEndValue(1.0);
+    indicatorAnim_->start();
+}
+
+void ViewModeSwitcher::updateIndicatorForMode(DocumentTab::ViewMode mode, bool animate)
+{
+    const QRectF target = targetRectForMode(mode);
+    if (!target.isValid() || target.isEmpty()) {
+        return;
+    }
+    if (isIndicatorAnimating() && animEndRect_ == target) {
+        return;
+    }
+    if (!animate || !isVisible() || prefersReducedMotion()) {
+        applyIndicatorImmediately();
+        return;
+    }
+    animateIndicatorTo(target);
+}
+
+void ViewModeSwitcher::clearHover()
+{
+    if (hoveredIndex_ != -1) {
+        hoveredIndex_ = -1;
+        update();
+    }
+}
+
+void ViewModeSwitcher::paintEvent(QPaintEvent* event)
+{
+    Q_UNUSED(event);
+    QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+
+    const QRectF track = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+    painter.setPen(QPen(borderColor_, 1.0));
+    painter.setBrush(panelBg_);
+    painter.drawRoundedRect(track, 9.0, 9.0);
+
+    if (!isIndicatorAnimating()) {
+        const QRectF target = targetRectForMode(mode_);
+        if (target.isValid() && !target.isEmpty()) {
+            indicatorRect_ = target;
+        }
+    }
+
+    // 非选中分段的悬停反馈（自绘，避免 QSS 悬停残留；移开即清除）
+    if (hoveredIndex_ >= 0 && hoveredIndex_ < buttons_.size()) {
+        QToolButton* hovered = buttons_.at(hoveredIndex_);
+        if (hovered && hovered != button(mode_)) {
+            const QRectF hoverRect = targetRectForButton(hovered);
+            if (hoverRect.isValid() && !hoverRect.isEmpty()) {
+                QColor hoverFill = hoverBg_;
+                hoverFill.setAlpha(theme_.dark ? 140 : 180);
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(hoverFill);
+                painter.drawRoundedRect(hoverRect.adjusted(1.0, 1.0, -1.0, -1.0), 7.0, 7.0);
+            }
+        }
+    }
+
+    // 选中滑块（带轻微投影与强调色描边）
+    if (indicatorRect_.isValid() && !indicatorRect_.isEmpty()) {
+        const QRectF pill = indicatorRect_.adjusted(0.5, 0.5, -0.5, -0.5);
+        const bool selectedHovered = hoveredIndex_ >= 0 && hoveredIndex_ < buttons_.size()
+            && buttons_.at(hoveredIndex_) == button(mode_);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(0, 0, 0, theme_.dark ? 46 : 20));
+        painter.drawRoundedRect(pill.translated(0.0, 1.0), 7.0, 7.0);
+        painter.setPen(QPen(accentBorder_, 1.0));
+        painter.setBrush(selectedHovered ? checkedHoverBg_ : checkedBg_);
+        painter.drawRoundedRect(pill, 7.0, 7.0);
+    }
+}
+
+void ViewModeSwitcher::resizeEvent(QResizeEvent* event)
+{
+    QWidget::resizeEvent(event);
+    if (QLayout* l = layout()) {
+        l->activate();
+    }
+    if (isIndicatorAnimating()) {
+        const QRectF current = indicatorRect_;
+        indicatorAnim_->stop();
+        indicatorRect_ = current;
+    }
+    applyIndicatorImmediately();
+}
+
+void ViewModeSwitcher::showEvent(QShowEvent* event)
+{
+    QWidget::showEvent(event);
+    if (QLayout* l = layout()) {
+        l->activate();
+    }
+    applyIndicatorImmediately();
+}
+
+void ViewModeSwitcher::hideEvent(QHideEvent* event)
+{
+    clearHover();
+    if (indicatorAnim_) {
+        indicatorAnim_->stop();
+    }
+    QWidget::hideEvent(event);
+}
+
+void ViewModeSwitcher::leaveEvent(QEvent* event)
+{
+    clearHover();
+    QWidget::leaveEvent(event);
 }
 
 bool ViewModeSwitcher::eventFilter(QObject* watched, QEvent* event)
 {
+    if (event->type() == QEvent::Enter || event->type() == QEvent::Leave) {
+        QToolButton* button = qobject_cast<QToolButton*>(watched);
+        if (button && buttons_.contains(button)) {
+            const int index = buttons_.indexOf(button);
+            if (event->type() == QEvent::Enter) {
+                if (hoveredIndex_ != index) {
+                    hoveredIndex_ = index;
+                    update();
+                }
+            } else if (hoveredIndex_ == index) {
+                hoveredIndex_ = -1;
+                update();
+            }
+        }
+        return QWidget::eventFilter(watched, event);
+    }
     if (event->type() == QEvent::KeyPress) {
         QToolButton* button = qobject_cast<QToolButton*>(watched);
         if (button && buttons_.contains(button)) {

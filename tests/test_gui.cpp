@@ -138,6 +138,7 @@ private slots:
     void taskCheckboxToggleFromPreview();
     void themeLinkUnderlineAndCodeBlockBorders();
     void focusModeKeyboardExit();
+    void menuBarHoverClearsOnLeave();
 };
 
 void TestGui::openFileShowsPreviewAndOutline()
@@ -2032,6 +2033,41 @@ void TestGui::focusModeKeyboardExit()
     QTest::keyClick(editor, Qt::Key_Escape);
     QTRY_VERIFY_WITH_TIMEOUT(!focus->isChecked(), 2000);
     QVERIFY(appMenu->isVisible());
+}
+
+void TestGui::menuBarHoverClearsOnLeave()
+{
+    MainWindow window;
+    window.resize(1000, 650);
+    window.show();
+    window.activateWindow();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    QTest::qWait(30);
+
+    QMenuBar* bar = window.findChild<QMenuBar*>(QStringLiteral("AppMenuBar"));
+    QVERIFY(bar != nullptr);
+    QVERIFY(!bar->actions().isEmpty());
+
+    // 悬停激活项：指针离开菜单栏后应立即清除激活高亮
+    const QRect firstItem = bar->actionGeometry(bar->actions().first());
+    QVERIFY(firstItem.isValid() && !firstItem.isEmpty());
+    QMouseEvent hover(QEvent::MouseMove, QPointF(firstItem.center()), Qt::NoButton, Qt::NoButton,
+                      Qt::NoModifier);
+    QApplication::sendEvent(bar, &hover);
+    QCoreApplication::processEvents();
+    QVERIFY(bar->activeAction() != nullptr);
+    QEvent leave(QEvent::Leave);
+    QApplication::sendEvent(bar, &leave);
+    QCoreApplication::processEvents();
+    QVERIFY(bar->activeAction() == nullptr);
+
+    // 键盘/点击后菜单栏持有焦点：指针离开也应清除，避免“文件”一直保持 :focus 高亮
+    bar->setFocus(Qt::OtherFocusReason);
+    QCoreApplication::processEvents();
+    QVERIFY(bar->hasFocus());
+    QApplication::sendEvent(bar, &leave);
+    QCoreApplication::processEvents();
+    QVERIFY(!bar->hasFocus());
 }
 
 QTEST_MAIN(TestGui)
